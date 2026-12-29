@@ -1,0 +1,422 @@
+namespace ares
+
+priv const WINDOW: u64 = 4194304
+
+priv struct Sections {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    inst: std.bytes.Bytes = std.bytes.Bytes.new()
+    addr: std.bytes.Bytes = std.bytes.Bytes.new()
+    cache: Addresses = Addresses {}
+}
+
+priv fn literal(mut s: Sections, data: [u8]) {
+    if data.len() == 0 { return }
+    if data.len() <= 17 { s.inst.push_byte((data.len() + 1).to_u8()) }
+    else {
+        s.inst.push_byte(1)
+        put_number(mut s.inst, data.len())
+    }
+    s.data.push_bytes(data)
+}
+
+priv fn copy_code(mut s: Sections, addr: u64, here: u64, len: u64) {
+    let mode: u64 = 0
+    let x = addr
+    if here - addr < x {
+        mode = 1
+        x = here - addr
+    }
+    for j in 0..4 {
+        let near = s.cache.near[j]
+        if near <= addr && addr - near < x {
+            mode = j + 2
+            x = addr - near
+        }
+    }
+    if x >= 128 && s.cache.same[addr % 768] == addr {
+        mode = 6 + (addr % 768) / 256
+        s.addr.push_byte((addr & 255).to_u8())
+    } else { put_number(mut s.addr, x) }
+    remember(mut s.cache, addr)
+    let code = 19 + mode * 16
+    if len >= 4 && len <= 18 { s.inst.push_byte((code + len - 3).to_u8()) }
+    else {
+        s.inst.push_byte(code.to_u8())
+        put_number(mut s.inst, len)
+    }
+}
+
+priv fn frame_header(offset: u64, span: u64, target: u64, adler: u32, flags: u8,
+                    data: [u8], inst: [u8], addr: [u8]) -> std.bytes.Bytes {
+    let meta = std.bytes.Bytes.new()
+    put_number(mut meta, target)
+    meta.push_byte(flags)
+    put_number(mut meta, data.len())
+    put_number(mut meta, inst.len())
+    put_number(mut meta, addr.len())
+    meta.push_u32_be(adler)
+    let b = std.bytes.Bytes.new()
+    if span != 0 {
+        b.push_byte(5)
+        put_number(mut b, span)
+        put_number(mut b, offset)
+    } else { b.push_byte(4) }
+    put_number(mut b, meta.len() + data.len() + inst.len() + addr.len())
+    b.push_bytes(meta)
+    move b
+}
+
+@derive(Copy)
+priv struct FrameSink { h: u64, hash: u64 }
+
+priv fn put_frame_bytes(sink: FrameSink, bytes: [u8]) needs { Host } fails { Issue } {
+    absorb(sink.hash, bytes)?
+    write_all(sink.h, bytes)?
+}
+
+priv fn write_frame(sink: FrameSink, offset: u64, span: u64, target: u64, adler: u32, flags: u8,
+                    data: [u8], inst: [u8], addr: [u8]) needs { Host } fails { Issue } {
+    let b = frame_header(offset, span, target, adler, flags, data, inst, addr)
+    put_frame_bytes(sink, b)?
+    put_frame_bytes(sink, data)?
+    put_frame_bytes(sink, inst)?
+    put_frame_bytes(sink, addr)?
+}
+
+priv fn index_key(x: u64) -> u64 { x.wrapping_mul(0x9e3779b185ebca87) >> 44 }
+
+priv const SHORT_MASK: u64 = 0xffffffffffff
+
+priv fn short_key(word: u64, bits: u64) -> u64 {
+    (word & SHORT_MASK).wrapping_mul(0x9e3779b185ebca87) >> (64 - bits)
+}
+
+priv fn target_match(target: [u8], pos: u64, bits: u64, mut map: [u64]) -> (u64, u64) {
+    let word = std.bytes.load_u64_le(target, pos) & SHORT_MASK
+    let slot = short_key(word, bits)
+    let pair = map[slot]
+    let prev = pair & 0xffffffff
+    map[slot] = (prev << 32) | (pos + 1)
+    let best: u64 = 0
+    let len: u64 = 0
+    for row in [prev, pair >> 32] {
+        if row != 0 && word == (std.bytes.load_u64_le(target, row - 1) & SHORT_MASK) {
+            let count = std.bytes.common_prefix_len(target[row - 1..], target[pos..])
+            if count > len {
+                best = row - 1
+                len = count
+            }
+        }
+    }
+    if len < 6 { return (0, 0) }
+    if len <= 64 && pos + 9 <= target.len() {
+        let ahead = std.bytes.load_u64_le(target, pos + 1) & SHORT_MASK
+        let next = map[short_key(ahead, bits)] & 0xffffffff
+        if next != 0 && ahead == (std.bytes.load_u64_le(target, next - 1) & SHORT_MASK) &&
+            std.bytes.common_prefix_len(target[next - 1..], target[pos + 1..]) > len + 1 {
+            return (0, 0)
+        }
+    }
+    let stop = std.num.min(pos + std.num.min(len, 128), target.len() - 7)
+    for q in pos + 1..stop {
+        let key = short_key(std.bytes.load_u64_le(target, q), bits)
+        map[key] = ((map[key] & 0xffffffff) << 32) | (q + 1)
+    }
+    (best, len)
+}
+
+priv fn make_table(src: [u8]) -> Vec<u32> {
+    let table = Vec.filled<u32>(524288, 0)
+    let map = table.view_of_mut()
+    let stride: u64 = if src.len() <= 262144 { 1 } else if src.len() <= MIB { 4 } else { 16 }
+    let i: u64 = 0
+    while i + 8 <= src.len() {
+        map[index_key(std.bytes.load_u64_le(src, i)) >> 1] = (i + 1).to_u32()
+        i += stride
+    }
+    move table
+}
+
+priv fn match_window(src: [u8], target: [u8], start: u64, aligned: bool, mut s: Sections) -> u64 {
+    let pos: u64 = 0
+    let pending: u64 = 0
+    let predicted = start
+    let source = Vec.new<u32>()
+    let previous = Vec.new<u64>()
+    let bits: u64 = if aligned || target.len() <= 262144 { 17 } else if target.len() <= MIB { 19 } else { 21 }
+    while pos + 8 <= target.len() {
+        let word = std.bytes.load_u64_le(target, pos)
+        let key = index_key(word)
+        let addr = predicted
+        let len: u64 = 0
+        if predicted + 8 <= src.len() && word == std.bytes.load_u64_le(src, predicted) {
+            len = std.bytes.common_prefix_len(src[predicted..], target[pos..])
+        }
+        if len < 8 {
+            if source.is_empty() { source = make_table(src) }
+            let row = source[key >> 1].to_u64()
+            if row != 0 && word == std.bytes.load_u64_le(src, row - 1) {
+                addr = row - 1
+                len = std.bytes.common_prefix_len(src[addr..], target[pos..])
+            }
+        }
+        if len < 8 {
+            if word == target[pos].to_u64().wrapping_mul(0x0101010101010101) {
+                let end = pos + 8
+                while end < target.len() && target[end] == target[pos] { end += 1 }
+                literal(mut s, target[pending..pos])
+                s.inst.push_byte(0)
+                put_number(mut s.inst, end - pos)
+                s.data.push_byte(target[pos])
+                predicted += end - pos
+                pos = end
+                pending = pos
+                continue
+            }
+            if previous.is_empty() { previous = Vec.filled<u64>(1 << bits, 0) }
+            let (from, count) = target_match(target, pos, bits, mut previous.view_of_mut())
+            addr = src.len() + from
+            len = count
+        }
+        if len < 6 {
+            pos += 1
+            predicted += 1
+            continue
+        }
+        if addr < src.len() {
+            while pos > pending && addr > 0 && src[addr - 1] == target[pos - 1] {
+                pos -= 1
+                addr -= 1
+                len += 1
+            }
+            predicted = addr + len
+        } else {
+            while pos > pending && addr > src.len() && target[addr - src.len() - 1] == target[pos - 1] {
+                pos -= 1
+                addr -= 1
+                len += 1
+                predicted -= 1
+            }
+            predicted += len
+        }
+        literal(mut s, target[pending..pos])
+        copy_code(mut s, addr, src.len() + pos, len)
+        pos += len
+        pending = pos
+    }
+    literal(mut s, target[pending..])
+    predicted + (target.len() - pos)
+}
+
+@derive(Copy)
+priv struct Anchor { word: u64 = 0, at: u64 = 0 }
+
+priv struct BaseIndex {
+    sha: std.bytes.Bytes
+    table: Vec<Anchor>
+    stride: u64
+}
+
+priv fn index_source(file: File, ui: Progress) -> BaseIndex needs { Host } fails { Issue } {
+    let h = hash_begin()?
+    defer hash_drop(h)
+    let buf = std.bytes.Bytes.new()
+    let table = Vec.new<Anchor>()
+    if file.size > WINDOW { table = Vec.filled<Anchor>(1048576, Anchor {}) }
+    let stride: u64 = 256
+    while stride < WINDOW && file.size / stride > 1048576 { stride *= 2 }
+    let at: u64 = 0
+    while at < file.size {
+        report(ui, .ReadingBase, at, file.size)?
+        let n = std.num.min(WINDOW, file.size - at)
+        read_at(file, at, n, mut buf)?
+        absorb(h, buf)?
+        if !table.is_empty() {
+            let map = table.view_of_mut()
+            let i: u64 = 0
+            while i + 8 <= n {
+                let word = std.bytes.load_u64_le(buf, i)
+                let key = index_key(word)
+                if word != 0 && word != std.u64.MAX {
+                    let pos = if map[key].word == word { 0u64 } else { at + i + 1 }
+                    map[key] = Anchor { word, at: pos }
+                }
+                i += stride
+            }
+        }
+        at += n
+    }
+    BaseIndex { sha: digest(h)?, table: move table, stride }
+}
+
+priv fn locate(index: BaseIndex, target: [u8], predicted: u64) -> (u64, bool) {
+    if index.table.is_empty() || target.len() < 64 { return (predicted, false) }
+    let n = std.num.min(target.len() - 7, std.num.min(5 * index.stride, 65536))
+    let offsets: [u64; 9] = [0; 9]
+    let votes: [u64; 9] = [0; 9]
+    let used: u64 = 0
+    let best = predicted
+    let score: u64 = 0
+    for sample in 0..9 {
+        let start = sample * (target.len() - 7 - n) / 8
+        for i in start..start + n {
+            let word = std.bytes.load_u64_le(target, i)
+            let row = index.table[index_key(word)]
+            if row.at == 0 || row.word != word { continue }
+            let pos = (row.at - 1).saturating_sub(i)
+            let slot: u64 = 0
+            while slot < used {
+                let current = offsets[slot]
+                if current <= pos + MIB / 2 && pos <= current + MIB / 2 { break }
+                slot += 1
+            }
+            if slot == used {
+                offsets[slot] = pos
+                used += 1
+            }
+            votes[slot] += 1
+            if votes[slot] > score {
+                score = votes[slot]
+                best = offsets[slot]
+            }
+            break
+        }
+    }
+    (best, score >= 7)
+}
+
+priv struct Pair {
+    version: u8 = 1
+    base: Fingerprint
+    target: Fingerprint
+}
+
+priv fn pack_section(mut data: std.bytes.Bytes, literals: bool) -> u8 needs { std.tasks.Tasks } {
+    let n = data.len()
+    if n < 80 { return 0 }
+    let packed = std.bytes.Bytes.from_vec(std.compress.zstd.compress(data))
+    let mode: u8 = 1
+    if n >= 32768 {
+        let large = literals && n >= 262144
+        let coded = ans_encode(data, large)
+        if coded.len() < packed.len() {
+            packed = move coded
+            mode = if large { 2 } else { 3 }
+        }
+    }
+    if (packed.len() + 4) * 100 >= n * 99 { return 0 }
+    data.clear()
+    put_number(mut data, n)
+    data.push_bytes(packed)
+    mode
+}
+
+@derive(Copy)
+priv struct Run { start: u64 = 0, offset: u64 = 0, len: u64 = 0 }
+
+priv fn moved_run(base: File, index: BaseIndex, target: [u8], offset: u64, span: u64,
+                  mut buf: std.bytes.Bytes) -> Run needs { Host } fails { Issue } {
+    if target.len() < PAGE || span == base.size || index.table.is_empty() { return Run {} }
+    let probes: u64 = 0
+    let step = std.num.max(PAGE, index.stride * 8)
+    let start: u64 = 0
+    while start + 8 <= target.len() {
+        let limit = std.num.min(start + std.num.min(3 * index.stride, 16384), target.len() - 7)
+        for i in start..limit {
+            let word = std.bytes.load_u64_le(target, i)
+            let row = index.table[index_key(word)]
+            if row.at == 0 || row.word != word { continue }
+            let pos = row.at - 1
+            if pos >= offset && pos + 8 <= offset + span { break }
+            let back = std.num.min(i, pos)
+            let size = std.num.min(base.size - pos, target.len() - i)
+            read_at(base, pos - back, back + size, mut buf)?
+            let count = std.bytes.common_prefix_len(buf.view_of()[back..], target[i..])
+            let lead: u64 = 0
+            while lead < back && buf.byte(back - lead - 1) == target[i - lead - 1] { lead += 1 }
+            if count + lead >= PAGE / 2 {
+                return Run { start: i - lead, offset: pos - lead, len: count + lead }
+            }
+            probes += 1
+            if probes == 4 { return Run {} }
+            break
+        }
+        start += step
+    }
+    Run {}
+}
+
+priv fn encode_window(base: File, index: BaseIndex, target: [u8], sink: FrameSink, compressed: bool,
+                      mut predicted: u64, mut src: std.bytes.Bytes) -> u8 needs { std.tasks.Tasks, Host } fails { Issue } {
+    let flags: u8 = 0
+    let cursor: u64 = 0
+    loop {
+        let rest = target[cursor..]
+        let (at, aligned) = locate(index, rest, predicted)
+        let offset = std.num.min(at.saturating_sub(MIB), base.size.saturating_sub(WINDOW + 2 * MIB))
+        let span = std.num.min(base.size - offset, WINDOW + 2 * MIB)
+        let run = moved_run(base, index, rest, offset, span, mut src)?
+        let n = if run.len == 0 { rest.len() } else { run.start }
+        if n != 0 || target.is_empty() {
+            read_at(base, offset, span, mut src)?
+            let sections = Sections {}
+            let next = match_window(src, rest[..n], at - offset, aligned, mut sections)
+            if sections.data.len() + sections.inst.len() + sections.addr.len() > n + 5 {
+                sections = Sections {}
+                literal(mut sections, rest[..n])
+            }
+            let mode: u8 = 0
+            if compressed {
+                mode = pack_section(mut sections.data, true)
+                mode |= pack_section(mut sections.inst, false) << 2u8
+                mode |= pack_section(mut sections.addr, false) << 4u8
+                flags |= mode
+            }
+            write_frame(sink, offset, span, n, std.compress.deflate.adler32(rest[..n]), mode,
+                        sections.data, sections.inst, sections.addr)?
+            predicted = std.num.min(base.size, offset + next)
+        }
+        if run.len == 0 { break }
+        let copy = Sections {}
+        copy_code(mut copy, 0, run.len, run.len)
+        let sum = std.compress.deflate.adler32(rest[n..n + run.len])
+        write_frame(sink, run.offset, run.len, run.len, sum, 0, copy.data, copy.inst, copy.addr)?
+        predicted = run.offset + run.len
+        cursor += n + run.len
+        if cursor == target.len() { break }
+    }
+    flags
+}
+
+priv fn encode(base: File, target: File, sink: FrameSink, compressed: bool, ui: Progress) -> Pair needs { std.tasks.Tasks, Host } fails { Issue } {
+    let h = sink.h
+    let index = index_source(base, ui)?
+    let hash = hash_begin()?
+    defer hash_drop(hash)
+    let magic: [u8; 5] = [0xd6, 0xc3, 0xc4, 0, 0]
+    write_all(h, magic)?
+    let streams: u8 = 0
+    let pos: u64 = 0
+    let predicted: u64 = 0
+    let src = std.bytes.Bytes.new()
+    let dst = std.bytes.Bytes.new()
+    loop {
+        report(ui, .Matching, pos, target.size)?
+        let n = std.num.min(WINDOW, target.size - pos)
+        read_at(target, pos, n, mut dst)?
+        absorb(hash, dst)?
+        streams |= encode_window(base, index, dst, sink, compressed, mut predicted, mut src)?
+        pos += n
+        if pos == target.size { break }
+    }
+    let compact = streams != 0
+    if compact {
+        seek(h, 8)?
+        write_all(h, COMPACT_MAGIC)?
+    }
+    Pair {
+        version: if compact { 2 } else { 1 }
+        base: Fingerprint { size: base.size, sha: index.sha.clone() }
+        target: Fingerprint { size: target.size, sha: digest(hash)? }
+    }
+}

@@ -1,0 +1,180 @@
+namespace ares
+
+priv const CLASSIC_KEY: str = "Ares.v1.P256"
+priv const HYBRID_KEY: str = "Ares.v1.Hybrid.P256"
+priv const PQ_KEY: str = "Ares.v1.Hybrid.MLDSA65"
+
+priv fn storage() -> u64 needs { Host } fails { Issue } {
+    let h: u64 = 0
+    let code = Host.ksp(mut h, wide("Microsoft Software Key Storage Provider"), 0)
+    if code.cast_unsigned() == 0x80090029 { fail issue(.StoreUnsupported) }
+    if code != 0 { fail with_detail(.StoreError, "$code") }
+    h
+}
+
+priv fn release_key(key: u64) needs { Host } {
+    if key != 0 { let _ = Host.free_key(key) }
+}
+
+priv fn non_exportable(key: u64) -> bool needs { Host } {
+    let policy: [u8; 4] = [0; 4]
+    let written: u32 = 0
+    Host.read_key_property(key, wide("Export Policy"), mut policy, 4, mut written, 0) == 0 &&
+        written == 4 && std.bytes.load_u32_le(policy, 0) == 0
+}
+
+priv fn lookup(store: u64, name: str) -> u64 needs { Host } fails { Issue } {
+    let key: u64 = 0
+    let code = Host.open_key(store, mut key, wide(name), 0, 0)
+    if code.cast_unsigned() == 0x80090029 { fail issue(.StoreUnsupported) }
+    if code.cast_unsigned() == 0x80090016 || code.cast_unsigned() == 0x80090011 { return 0 }
+    if code != 0 { fail with_detail(.KeyError, "$code") }
+    errdefer release_key(key)
+    if !non_exportable(key) { fail issue(.KeyPolicy) }
+    key
+}
+
+priv fn key_algorithm(pq: bool) -> str {
+    if pq { "ML-DSA" } else { "ECDSA_P256" }
+}
+
+priv fn can_ml_dsa(store: u64) -> bool needs { Host } fails { Issue } {
+    let h: u64 = 0
+    let code = Host.open_algorithm(mut h, wide("ML-DSA"), 0, 0)
+    if code.cast_unsigned() == 0xc0000225 || code.cast_unsigned() == 0xc00000bb { return false }
+    if code != 0 { fail with_detail(.PqQuery, "$code") }
+    close_algorithm(h)
+    let status = Host.supports_key(store, wide("ML-DSA"), 0)
+    if status.cast_unsigned() == 0x80090029 { return false }
+    if status != 0 { fail with_detail(.PqQuery, "$status") }
+    true
+}
+
+priv fn keep_wide(data: [u16]) { let _ = data.len() }
+
+priv fn generate(store: u64, name: str, pq: bool) -> u64 needs { Host } fails { Issue } {
+    let key: u64 = 0
+    let label = wide(name)
+    defer keep_wide(label)
+    let ptr = if name.is_empty() { 0u64 } else { wide_pointer(label) }
+    let code = Host.make_key(store, mut key, wide(key_algorithm(pq)), ptr, 0, 0)
+    if code.cast_unsigned() == 0x80090029 { fail issue(.StoreUnsupported) }
+    if code != 0 { fail with_detail(.KeyCreate, "$code") }
+    let persisted = false
+    errdefer {
+        if !persisted || Host.delete_pending_key(key, 0) != 0 { release_key(key) }
+    }
+    if pq {
+        let parameter: [u8; 6] = [54, 0, 53, 0, 0, 0]
+        let result = Host.key_property(key, wide("ParameterSetName"), parameter, 6, 0)
+        if result != 0 { fail with_detail(.PqSetup, "$result") }
+    }
+    let no_export: [u8; 4] = [0; 4]
+    if Host.key_property(key, wide("Export Policy"), no_export, 4, 0) != 0 {
+        fail issue(.KeyPolicy)
+    }
+    let result = Host.finish_key(key, 0)
+    if result != 0 { fail with_detail(.KeySave, "$result") }
+    persisted = !name.is_empty()
+    if !non_exportable(key) { fail issue(.KeyPolicy) }
+    let _ = get_public(key, pq)?
+    key
+}
+
+@derive(Copy)
+priv struct Signer { ec: u64 = 0, pq: u64 = 0 }
+
+priv fn signer(create: bool) -> Signer needs { Host } fails { Issue } {
+    let s = storage()?
+    defer release_key(s)
+    let classic = lookup(s, CLASSIC_KEY)?
+    errdefer release_key(classic)
+    let ec = lookup(s, HYBRID_KEY)?
+    errdefer release_key(ec)
+    let pq = lookup(s, PQ_KEY)?
+    errdefer release_key(pq)
+    if classic != 0 {
+        if ec != 0 || pq != 0 { fail issue(.IdentityConflict) }
+        return Signer { ec: classic }
+    }
+    if ec != 0 {
+        if pq == 0 { fail issue(.PqMissing) }
+        return Signer { ec, pq }
+    }
+    if pq != 0 { fail issue(.IdentityConflict) }
+    if !create { return Signer {} }
+    if !can_ml_dsa(s)? { return Signer { ec: generate(s, CLASSIC_KEY, false)? } }
+    let fresh = generate(s, PQ_KEY, true)?
+    errdefer { if Host.delete_pending_key(fresh, 0) != 0 { release_key(fresh) } }
+    let companion = generate(s, HYBRID_KEY, false)?
+    Signer { ec: companion, pq: fresh }
+}
+
+priv fn close_signer(keys: Signer) needs { Host } {
+    release_key(keys.ec)
+    release_key(keys.pq)
+}
+
+priv fn blob_type(pq: bool) -> str { if pq { "PQDSAPUBLICBLOB" } else { "ECCPUBLICBLOB" } }
+
+priv fn blob_head(pq: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if pq {
+        b.push_u32_le(0x4b505344)
+        b.push_u32_le(6)
+        b.push_u32_le(1952)
+        b.push_u16_le(54)
+        b.push_u16_le(53)
+        b.push_u16_le(0)
+    } else {
+        b.push_u32_le(0x31534345)
+        b.push_u32_le(32)
+    }
+    move b
+}
+
+priv fn get_public(key: u64, pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let head = blob_head(pq)
+    let n = head.len() + if pq { 1952 } else { 64 }
+    let blob = std.bytes.Bytes.zeroed(n)
+    let len: u32 = 0
+    let code = Host.public_key(key, 0, wide(blob_type(pq)), 0, mut blob.slice_mut(0, n), n.to_u32(), mut len, 0)
+    if code != 0 || len.to_u64() != n || !same(blob.view_range(0, head.len()), head) {
+        fail with_detail(.PublicKey, "$code, $len B")
+    }
+    blob.consume(head.len())
+    move blob
+}
+
+priv fn sign_value(key: u64, data: [u8], pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let n: u64 = if pq { 3309 } else { 64 }
+    let sig = std.bytes.Bytes.zeroed(n)
+    let size: u32 = 0
+    let code = Host.sign(key, 0, data, data.len().to_u32(), mut sig.slice_mut(0, n), n.to_u32(), mut size, 0)
+    if code != 0 || size.to_u64() != n { fail with_detail(.SignError, "$code") }
+    move sig
+}
+
+priv fn verify_value(public: [u8], data: [u8], sig: [u8], pq: bool) needs { Host } fails { Issue } {
+    if (pq && (public.len() != 1952 || sig.len() != 3309)) || (!pq && (public.len() != 64 || sig.len() != 64)) {
+        fail issue(.KeyLength)
+    }
+    if pq {
+        let verified = Host.verify_pq(public, public.len(), data, data.len(), sig, sig.len())
+        if verified < 0 { fail issue(.HybridRequired) }
+        if verified != 1 { fail issue(.InvalidSignature) }
+        return
+    }
+    let provider = algorithm(key_algorithm(pq))?
+    defer close_algorithm(provider)
+    let blob = blob_head(pq)
+    blob.push_bytes(public)
+    let key: u64 = 0
+    if Host.import_key(provider, 0, wide(blob_type(pq)), mut key, blob, blob.len().to_u32(), 0) != 0 {
+        fail issue(.KeyRejected)
+    }
+    defer { let _ = Host.destroy_key(key) }
+    if Host.verify(key, 0, data, data.len().to_u32(), sig, sig.len().to_u32(), 0) != 0 {
+        fail issue(.InvalidSignature)
+    }
+}

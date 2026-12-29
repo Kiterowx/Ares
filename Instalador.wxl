@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WixLocalization xmlns="http://wixtoolset.org/schemas/v4/wxl" Culture="en-US" Codepage="65001" SummaryInformationCodepage="1252">
+
+  <String Id="ES_Name" Value="Español" />
+  <String Id="ES_Language" Value="Idioma" />
+  <String Id="ES_Tag" Value="es" />
+  <String Id="ES_Newer" Value="Ya hay una versión más reciente de Ares." />
+  <String Id="ES_Requires" Value="Ares requiere Windows 10 u 11 (x64)." />
+  <String Id="ES_FileType" Value="Parche de Ares" />
+  <String Id="ES_InstallTitle" Value="Instalar Ares" />
+  <String Id="ES_Welcome" Value="Ares se instalará para tu cuenta y aparecerá en el menú Inicio." />
+  <String Id="ES_Install" Value="Instalar" />
+  <String Id="ES_Installing" Value="Instalando Ares" />
+  <String Id="ES_Progress" Value="Copiando archivos…" />
+  <String Id="ES_FinishTitle" Value="Ares instalado" />
+  <String Id="ES_Finish" Value="Abre Ares desde Inicio o elige «Abrir con» en el menú del parche." />
+  <String Id="ES_InUse" Value="Cierra los programas que usan estos archivos y pulsa Reintentar." />
+  <String Id="ES_Retry" Value="Reintentar" />
+  <String Id="ES_Ignore" Value="Omitir" />
+  <String Id="ES_Error" Value="Se produjo un error." />
+  <String Id="ES_Abort" Value="Anular" />
+  <String Id="ES_No" Value="No" />
+  <String Id="ES_Ok" Value="Aceptar" />
+  <String Id="ES_Yes" Value="Sí" />
+  <String Id="ES_Failed" Value="Windows no pudo terminar la operación." />
+  <String Id="ES_Extracted" Value="Extracción completa." />
+  <String Id="ES_Cancel" Value="Cancelar" />
+  <String Id="ES_Close" Value="Cerrar" />
+  <String Id="ES_Cancelled" Value="Operación cancelada." />
+  <String Id="ES_Back" Value="Cambiar idioma" />
+
+  <String Id="EN_Name" Value="English" />
+  <String Id="EN_Language" Value="Language" />
+  <String Id="EN_Tag" Value="en" />
+  <String Id="EN_Newer" Value="A newer version of Ares is installed." />
+  <String Id="EN_Requires" Value="Ares requires Windows 10 or 11 (x64)." />
+  <String Id="EN_FileType" Value="Ares patch" />
+  <String Id="EN_InstallTitle" Value="Install Ares" />
+  <String Id="EN_Welcome" Value="Ares will be installed for this account and added to the Start menu." />
+  <String Id="EN_Install" Value="Install" />
+  <String Id="EN_Installing" Value="Installing Ares" />
+  <String Id="EN_Progress" Value="Copying files…" />
+  <String Id="EN_FinishTitle" Value="Ares installed" />
+  <String Id="EN_Finish" Value="Open Ares from Start or choose Open with from the patch’s context menu." />
+  <String Id="EN_InUse" Value="Close the programs using these files and try again." />
+  <String Id="EN_Retry" Value="Retry" />
+  <String Id="EN_Ignore" Value="Ignore" />
+  <String Id="EN_Error" Value="An error occurred." />
+  <String Id="EN_Abort" Value="Abort" />
+  <String Id="EN_No" Value="No" />
+  <String Id="EN_Ok" Value="OK" />
+  <String Id="EN_Yes" Value="Yes" />
+  <String Id="EN_Failed" Value="Windows could not complete the operation." />
+  <String Id="EN_Extracted" Value="Extraction complete." />
+  <String Id="EN_Cancel" Value="Cancel" />
+  <String Id="EN_Close" Value="Close" />
+  <String Id="EN_Cancelled" Value="Cancelled." />
+  <String Id="EN_Back" Value="Change language" />
+
+  <String Id="JA_Name" Value="日本語" />
+  <String Id="JA_Language" Value="言語" />
+  <String Id="JA_Tag" Value="ja" />
+  <String Id="JA_Newer" Value="新しいバージョンの Ares がインストールされています。" />
+  <String Id="JA_Requires" Value="Ares には Windows 10 または 11 (x64) が必要です。" />
+  <String Id="JA_FileType" Value="Ares パッチ" />
+  <String Id="JA_InstallTitle" Value="Ares のインストール" />
+  <String Id="JA_Welcome" Value="このユーザー用に Ares をインストールし、スタートメニューに追加します。" />
+  <String Id="JA_Install" Value="インストール" />
+  <String Id="JA_Installing" Value="Ares をインストール中" />
+  <String Id="JA_Progress" Value="ファイルをコピーしています…" />
+  <String Id="JA_FinishTitle" Value="インストール完了" />
+  <String Id="JA_Finish" Value="スタートメニューで Ares を開くか、パッチのメニューで「プログラムから開く」を選びます。" />
+  <String Id="JA_InUse" Value="これらのファイルを使用中のアプリを閉じ、再試行してください。" />
+  <String Id="JA_Retry" Value="再試行" />
+  <String Id="JA_Ignore" Value="無視" />
+  <String Id="JA_Error" Value="エラーが発生しました。" />
+  <String Id="JA_Abort" Value="中止" />
+  <String Id="JA_No" Value="いいえ" />
+  <String Id="JA_Ok" Value="OK" />
+  <String Id="JA_Yes" Value="はい" />
+  <String Id="JA_Failed" Value="操作を完了できませんでした。" />
+  <String Id="JA_Extracted" Value="展開が完了しました。" />
+  <String Id="JA_Cancel" Value="キャンセル" />
+  <String Id="JA_Close" Value="閉じる" />
+  <String Id="JA_Cancelled" Value="キャンセルしました。" />
+  <String Id="JA_Back" Value="言語を変更" />
+
+  <String Id="PT_Name" Value="Português (Brasil)" />
+  <String Id="PT_Language" Value="Idioma" />
+  <String Id="PT_Tag" Value="pt-BR" />
+  <String Id="PT_Newer" Value="Uma versão mais recente do Ares já está instalada." />
+  <String Id="PT_Requires" Value="O Ares requer Windows 10 ou 11 (x64)." />
+  <String Id="PT_FileType" Value="Patch do Ares" />
+  <String Id="PT_InstallTitle" Value="Instalar o Ares" />
+  <String Id="PT_Welcome" Value="O Ares será instalado para a sua conta e aparecerá no menu Iniciar." />
+  <String Id="PT_Install" Value="Instalar" />
+  <String Id="PT_Installing" Value="Instalando o Ares" />
+  <String Id="PT_Progress" Value="Copiando arquivos…" />
+  <String Id="PT_FinishTitle" Value="Instalação concluída" />
+  <String Id="PT_Finish" Value="Abra o Ares pelo menu Iniciar ou escolha «Abrir com» no menu do patch." />
+  <String Id="PT_InUse" Value="Feche os programas que usam estes arquivos e tente novamente." />
+  <String Id="PT_Retry" Value="Repetir" />
+  <String Id="PT_Ignore" Value="Ignorar" />
+  <String Id="PT_Error" Value="Ocorreu um erro." />
+  <String Id="PT_Abort" Value="Interromper" />
+  <String Id="PT_No" Value="Não" />
+  <String Id="PT_Ok" Value="OK" />
+  <String Id="PT_Yes" Value="Sim" />
+  <String Id="PT_Failed" Value="O Windows não pôde concluir a operação." />
+  <String Id="PT_Extracted" Value="Extração concluída." />
+  <String Id="PT_Cancel" Value="Cancelar" />
+  <String Id="PT_Close" Value="Fechar" />
+  <String Id="PT_Cancelled" Value="Operação cancelada." />
+  <String Id="PT_Back" Value="Alterar idioma" />
+
+  <String Id="ZH_Name" Value="简体中文" />
+  <String Id="ZH_Language" Value="语言" />
+  <String Id="ZH_Tag" Value="zh-Hans" />
+  <String Id="ZH_Newer" Value="已安装更新版本的 Ares。" />
+  <String Id="ZH_Requires" Value="Ares 需要 Windows 10 或 11 (x64)。" />
+  <String Id="ZH_FileType" Value="Ares 补丁" />
+  <String Id="ZH_InstallTitle" Value="安装 Ares" />
+  <String Id="ZH_Welcome" Value="仅为当前 Windows 账户安装，并在开始菜单中添加 Ares。" />
+  <String Id="ZH_Install" Value="安装" />
+  <String Id="ZH_Installing" Value="正在安装 Ares" />
+  <String Id="ZH_Progress" Value="正在复制文件…" />
+  <String Id="ZH_FinishTitle" Value="安装完成" />
+  <String Id="ZH_Finish" Value="从开始菜单启动 Ares，或在补丁文件的菜单中选择“打开方式”。" />
+  <String Id="ZH_InUse" Value="关闭正在使用这些文件的程序，然后重试。" />
+  <String Id="ZH_Retry" Value="重试" />
+  <String Id="ZH_Ignore" Value="忽略" />
+  <String Id="ZH_Error" Value="出现错误。" />
+  <String Id="ZH_Abort" Value="中止" />
+  <String Id="ZH_No" Value="否" />
+  <String Id="ZH_Ok" Value="确定" />
+  <String Id="ZH_Yes" Value="是" />
+  <String Id="ZH_Failed" Value="Windows 无法完成此操作。" />
+  <String Id="ZH_Extracted" Value="提取完成。" />
+  <String Id="ZH_Cancel" Value="取消" />
+  <String Id="ZH_Close" Value="关闭" />
+  <String Id="ZH_Cancelled" Value="操作已取消。" />
+  <String Id="ZH_Back" Value="更改语言" />
+
+  <String Id="RU_Name" Value="Русский" />
+  <String Id="RU_Language" Value="Язык" />
+  <String Id="RU_Tag" Value="ru" />
+  <String Id="RU_Newer" Value="Уже установлена более новая версия Ares." />
+  <String Id="RU_Requires" Value="Для Ares нужна Windows 10 или 11 (x64)." />
+  <String Id="RU_FileType" Value="Патч Ares" />
+  <String Id="RU_InstallTitle" Value="Установка Ares" />
+  <String Id="RU_Welcome" Value="Ares будет доступен в меню &quot;Пуск&quot; для вашей учётной записи." />
+  <String Id="RU_Install" Value="Установить" />
+  <String Id="RU_Installing" Value="Установка Ares" />
+  <String Id="RU_Progress" Value="Копирование файлов…" />
+  <String Id="RU_FinishTitle" Value="Установка завершена" />
+  <String Id="RU_Finish" Value="Запустите Ares из меню «Пуск» или выберите «Открыть с помощью» в меню патча." />
+  <String Id="RU_InUse" Value="Закройте программы, которые используют эти файлы, и повторите попытку." />
+  <String Id="RU_Retry" Value="Повторить" />
+  <String Id="RU_Ignore" Value="Пропустить" />
+  <String Id="RU_Error" Value="Произошла ошибка." />
+  <String Id="RU_Abort" Value="Прервать" />
+  <String Id="RU_No" Value="Нет" />
+  <String Id="RU_Ok" Value="ОК" />
+  <String Id="RU_Yes" Value="Да" />
+  <String Id="RU_Failed" Value="Windows не удалось завершить операцию." />
+  <String Id="RU_Extracted" Value="Файлы извлечены." />
+  <String Id="RU_Cancel" Value="Отмена" />
+  <String Id="RU_Close" Value="Закрыть" />
+  <String Id="RU_Cancelled" Value="Операция отменена." />
+  <String Id="RU_Back" Value="Сменить язык" />
+</WixLocalization>

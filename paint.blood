@@ -1,0 +1,338 @@
+namespace ares
+
+priv const WIDTH: i32 = 880
+priv const HEIGHT: i32 = 632
+priv const NAV_H: i32 = 78
+priv const FORM_X: i32 = 40
+priv const FORM_W: i32 = 800
+priv const FILE_W: i32 = 659
+
+priv const BAR: u32 = 0x15131c
+priv const ACTIVE: u32 = 0x252231
+priv const NAV_TEXT: u32 = 0xc7d5e5
+priv const GOLD: u32 = 0x3db6f2
+priv const PAPER: u32 = 0xf2f7fb
+priv const WHITE: u32 = 0xffffff
+priv const CREAM: u32 = 0xfaffff
+priv const INK: u32 = 0x1c182c
+priv const MUTED: u32 = 0x555261
+priv const LINE: u32 = 0xc1cbd5
+priv const ACCENT: u32 = 0x2612a5
+priv const PRESSED: u32 = 0x170b7e
+priv const ON_RED: u32 = 0xf4faff
+priv const SUCCESS: u32 = 0x4d6121
+priv const CAUTION: u32 = 0x0b4593
+priv const TINT: u32 = 0xeef1fc
+priv const WARNING: u32 = 0xd8efff
+
+@repr(C) @derive(Copy)
+priv struct Contrast { size: u32 = 16, flags: u32 = 0, scheme: u64 = 0 }
+
+priv fn contrast_mode(hwnd: u64) needs { Host } {
+    let settings = Contrast {}
+    let _ = Host.contrast(0x42, 16, mut settings, 0)
+    store(hwnd, "contrast", (settings.flags & 1).to_u64())
+}
+
+priv fn tone(hwnd: u64, color: u32) -> u32 needs { Host } {
+    if prop(hwnd, "contrast") == 0 { return color }
+    let index: i32 = if color == PAPER || color == WHITE || color == CREAM || color == TINT || color == WARNING { 5 }
+        else if color == BAR { 15 }
+        else if color == ACCENT || color == PRESSED || color == ACTIVE { 13 }
+        else if color == ON_RED || color == GOLD { 14 }
+        else if color == NAV_TEXT { 18 } else { 8 }
+    Host.system_color(index)
+}
+
+priv fn px(scale: i32, x: i32) -> i32 { (scale * x + 50) / 100 }
+
+priv fn coords(scale: i32, x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x: px(scale, x), y: px(scale, y), right: px(scale, x + w), bottom: px(scale, y + h) }
+}
+
+@derive(Copy)
+priv struct Canvas { hwnd: u64, dc: u64, scale: i32 }
+
+priv fn scale_of(hwnd: u64) -> i32 needs { Host } {
+    let n = prop(hwnd, "zoom")
+    if n == 0 { return 100 }
+    n.to_i32()
+}
+
+priv fn font_create(scale: i32, name: str, height: i32, weight: i32) -> u64 needs { Host } {
+    Host.font(-px(scale, height), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide(name))
+}
+
+priv fn has_glyphs(dc: u64, face: str, sample: str) -> bool needs { Host } {
+    let font = font_create(100, face, 16, 400)
+    if font == 0 { return false }
+    defer { let _ = Host.free(font) }
+    font_covers(dc, font, wide(sample))
+}
+
+priv fn font_covers(dc: u64, font: u64, units: [u16]) -> bool needs { Host } {
+    if font == 0 || units.len() < 2 || units.len() > 32768 { return false }
+    let old = Host.select(dc, font)
+    if old == 0 { return false }
+    defer { let _ = Host.select(dc, old) }
+    let count = units.len() - 1
+    let glyphs = Vec.filled<u16>(count, 0)
+    if Host.glyph_indices(dc, units, count.to_i32(), mut glyphs.view_of_mut(), 1) != count.to_u32() { return false }
+    for glyph in glyphs {
+        if glyph == 0 || glyph == 0xffff { return false }
+    }
+    true
+}
+
+priv const JAPANESE_FACES: [str; 7] = ["Yu Gothic UI", "Meiryo UI", "Meiryo", "Noto Sans CJK JP", "Noto Sans JP", "MS UI Gothic", "Noto Sans CJK SC"]
+priv const CHINESE_FACES: [str; 7] = ["Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "SimSun", "WenQuanYi Micro Hei", "Noto Sans CJK JP"]
+
+priv fn interface_face(lang: u64) -> str needs { Host } {
+    if lang != 3 && lang != 5 { return "Segoe UI" }
+    let dc = Host.memory_dc(0)
+    if dc != 0 {
+        defer { let _ = Host.free_dc(dc) }
+        if lang == 3 {
+            for face in JAPANESE_FACES {
+                if has_glyphs(dc, face, "日本語あア漢証") { return face.clone() }
+            }
+        } else {
+            for face in CHINESE_FACES {
+                if has_glyphs(dc, face, "简体中文补丁汉") { return face.clone() }
+            }
+        }
+    }
+    if lang == 3 { "Yu Gothic UI" } else { "Microsoft YaHei UI" }
+}
+
+priv const PATH_FACES: [str; 7] = ["Noto Sans CJK JP", "Noto Sans CJK SC", "Yu Gothic UI", "Microsoft YaHei UI", "Meiryo UI", "Malgun Gothic", "Noto Sans CJK KR"]
+
+priv fn path_font(hwnd: u64, ctl: u64, cached: u64) -> u64 needs { Host } {
+    let n = Host.text_len(ctl)
+    if n < 1 || n > 32767 { return 0 }
+    let text = Vec.filled<u16>((n + 1).to_u64(), 0)
+    if Host.text(ctl, mut text.view_of_mut(), n + 1) != n { return 0 }
+    let east_asian = false
+    for u in text.view_of() {
+        if u >= 0xd800 && u < 0xe000 { return 0 }
+        if (u >= 0x2e80 && u <= 0x9fff) || (u >= 0xac00 && u <= 0xd7a3) ||
+            (u >= 0xf900 && u <= 0xfaff) || (u >= 0xff00 && u <= 0xffef) { east_asian = true }
+    }
+    if !east_asian { return 0 }
+    let dc = Host.memory_dc(0)
+    if dc == 0 { return 0 }
+    defer { let _ = Host.free_dc(dc) }
+    if font_covers(dc, prop(hwnd, "body"), text) { return 0 }
+    if font_covers(dc, cached, text) { return cached }
+    for face in PATH_FACES {
+        let f = font_create(scale_of(hwnd), face, 16, 400)
+        if font_covers(dc, f, text) { return f }
+        if f != 0 { let _ = Host.free(f) }
+    }
+    0
+}
+
+priv fn refresh_path_font(hwnd: u64, id: i32) needs { Host } {
+    let ctl = item(hwnd, id)
+    if ctl == 0 { return }
+    let key = "pathfont$id"
+    let cached = prop(hwnd, key)
+    let alt = path_font(hwnd, ctl, cached)
+    let wanted = if alt == 0 { prop(hwnd, "body") } else { alt }
+    if Host.send(ctl, 0x31, 0, 0) != wanted {
+        let _ = Host.send(ctl, 0x30, wanted, 1)
+    }
+    if alt != cached {
+        store(hwnd, key, alt)
+        if cached != 0 { let _ = Host.free(cached) }
+    }
+}
+
+priv fn resources(hwnd: u64, scale: i32) needs { Host } {
+    store(hwnd, "zoom", scale.to_u64())
+    contrast_mode(hwnd)
+    let lang = language(hwnd)
+    let face = interface_face(lang)
+    store(hwnd, "h1", font_create(scale, face, 29, 600))
+    store(hwnd, "lead", font_create(scale, face, 22, 600))
+    store(hwnd, "body", font_create(scale, face, 16, 400))
+    store(hwnd, "small", font_create(scale, face, 14, 400))
+    store(hwnd, "bold", font_create(scale, face, 15, 600))
+    store(hwnd, "nav", font_create(scale, face, 16, 600))
+    store(hwnd, "code", font_create(scale, "Consolas", 16, 400))
+}
+
+priv const FONTS: [str; 7] = ["h1", "lead", "body", "small", "bold", "nav", "code"]
+
+priv fn change_fonts(hwnd: u64) needs { Host } {
+    let old: [u64; 7] = [0; 7]
+    for i in 0..FONTS.len() { old[i] = prop(hwnd, FONTS[i]) }
+    resources(hwnd, scale_of(hwnd))
+    for id in 201..204 { refresh_path_font(hwnd, id.to_i32()) }
+    for id in 204..293 {
+        let ctl = item(hwnd, id.to_i32())
+        if ctl == 0 { continue }
+        let current = Host.send(ctl, 0x31, 0, 0)
+        if current == 0 { continue }
+        for i in 0..FONTS.len() {
+            if current == old[i] {
+                let _ = Host.send(ctl, 0x30, prop(hwnd, FONTS[i]), 0)
+                break
+            }
+        }
+    }
+    for font in old { let _ = Host.free(font) }
+}
+
+priv fn release_resources(hwnd: u64) needs { Host } {
+    for id in 201..204 {
+        let alt = Host.remove(hwnd, wide("pathfont$id"))
+        if alt != 0 { let _ = Host.free(alt) }
+    }
+    for name in FONTS { let _ = Host.free(Host.remove(hwnd, wide(name))) }
+}
+
+@repr(C) @derive(Copy)
+priv struct Extent { w: i32 = 0, h: i32 = 0 }
+
+priv fn text_width(c: Canvas, text: str, font: str) -> i32 needs { Host } {
+    let _ = Host.select(c.dc, prop(c.hwnd, font))
+    let s = wide(text)
+    let extent = Extent {}
+    let _ = Host.extent(c.dc, s, s.len().to_i32() - 1, mut extent)
+    (extent.w * 100 + c.scale - 1) / c.scale
+}
+
+priv fn block(c: Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) needs { Host } {
+    let r = coords(c.scale, x, y, w, h)
+    let _ = Host.brush(c.dc, tone(c.hwnd, color))
+    let brush = Host.stock(18)
+    if radius == 0 {
+        let _ = Host.fill(c.dc, r, brush)
+    } else {
+        let _ = Host.select(c.dc, brush)
+        let _ = Host.select(c.dc, Host.stock(8))
+        let diameter = px(c.scale, 2 * radius)
+        let _ = Host.round(c.dc, r.x, r.y, r.right + 1, r.bottom + 1, diameter, diameter)
+    }
+}
+
+priv fn label(c: Canvas, s: str, x: i32, y: i32, w: i32, h: i32, font: str, color: u32, align: u32) needs { Host } {
+    if s.is_empty() { return }
+    let _ = Host.select(c.dc, prop(c.hwnd, font))
+    let _ = Host.mode(c.dc, 1)
+    let _ = Host.text_color(c.dc, tone(c.hwnd, color))
+    let _ = Host.draw(c.dc, wide(s), -1, coords(c.scale, x, y, w, h), 0x8824 | align)
+}
+
+priv fn box(c: Canvas, x: i32, y: i32, w: i32, h: i32, focused: bool) needs { Host } {
+    block(c, x, y, w, h, 8, if focused { ACCENT } else { LINE })
+    let edge: i32 = if focused { if c.scale < 100 { 3 } else { 2 } } else if c.scale < 100 { 2 } else { 1 }
+    block(c, x + edge, y + edge, w - 2 * edge, h - 2 * edge, 8 - edge, WHITE)
+}
+
+priv fn picture(c: Canvas, resource: u64, x: i32, y: i32, size: i32) needs { Host } {
+    let n = px(c.scale, size)
+    let icon = Host.load_image(Host.module(0), resource, 1, n, n, 0x8000)
+    if icon != 0 {
+        let _ = Host.draw_icon(c.dc, px(c.scale, x), px(c.scale, y), icon, n, n, 0, 0, 3)
+    }
+}
+
+priv fn row_top(row: i32) -> i32 { 174 + 82 * row }
+
+priv fn empty_page(hwnd: u64) -> bool needs { Host } {
+    prop(hwnd, "page") == 1 && prop(hwnd, "editing") == 0
+}
+
+priv fn paint_home(c: Canvas) needs { Host } {
+    block(c, 40, 116, 800, 476, 14, LINE)
+    block(c, 41, 117, 798, 474, 13, CREAM)
+    picture(c, 104, 379, 201, 122)
+}
+
+priv fn paint_form(c: Canvas, creating: bool) needs { Host } {
+    let hw = c.hwnd
+    let focus = Host.focused()
+    let format = prop(hw, "format")
+    let raw = !creating && format == 2
+    for j in 0..3 {
+        let i = j.to_i32()
+        let y = row_top(i)
+        box(c, FORM_X, y, FILE_W, 44, focus == item(hw, 201 + i))
+        let art: u64 = if i == 2 { 121 } else if i == 0 && !creating && !raw { 102 } else { 120 }
+        picture(c, art, 54, y + 11, 22)
+    }
+    if !creating && format != 0 {
+        box(c, FORM_X, 420, FORM_W, 44, focus == item(hw, 204))
+        picture(c, if raw { 122 } else { 126 }, 54, 431, 22)
+    }
+    if prop(hw, "busy") == 0 && !get_text(hw, 254).is_empty() {
+        let state = prop(hw, "state")
+        let icon: u64 = if state == 2 { 122 } else if state == 1 { 123 }
+            else if raw || (creating && prop(hw, "raw") == 1) { 120 } else { 119 }
+        picture(c, icon, 40, 482, 21)
+    }
+    block(c, 40, 534, 800, 1, 0, LINE)
+    if prop(hw, "busy") != 0 {
+        let value = prop(hw, "progress").to_i32()
+        block(c, 40, 533, 800, 4, 2, LINE)
+        if value > 0 { block(c, 40, 533, std.num.min(800, 800 * value / 1000), 4, 2, ACCENT) }
+    }
+}
+
+priv fn paint_identity(c: Canvas) needs { Host } {
+    let hw = c.hwnd
+    if Host.text_len(item(hw, 260)) > 0 {
+        box(c, 40, 192, 800, 46, Host.focused() == item(hw, 260))
+        picture(c, 126, 54, 204, 22)
+    } else {
+        block(c, 40, 162, 800, 108, 9, WHITE)
+        picture(c, 101, 58, 193, 46)
+    }
+    block(c, 40, 380, 800, 1, 0, LINE)
+}
+
+priv fn paint_guide(c: Canvas) needs { Host } {
+    for i in 0..4 {
+        let y = 175 + i.to_i32() * 109
+        let n = i + 1
+        block(c, 40, y, 43, 43, 22, TINT)
+        label(c, "$n", 40, y, 43, 43, "nav", if prop(c.hwnd, "contrast") == 0 { ACCENT } else { INK }, 1)
+    }
+}
+
+priv fn paint_background(c: Canvas) needs { Host } {
+    let hw = c.hwnd
+    block(c, 0, 0, WIDTH, HEIGHT, 0, PAPER)
+    block(c, 0, 0, WIDTH, NAV_H, 0, BAR)
+    picture(c, 101, 27, 17, 44)
+    if prop(hw, "contrast") == 0 { picture(c, 103, 82, -10, 98) }
+    else { label(c, "Ares", 82, 0, 113, NAV_H, "h1", NAV_TEXT, 0) }
+    if prop(hw, "contrast") == 0 { block(c, 706, 24, 1, 30, 0, 0x40333e) }
+    let page = prop(hw, "page")
+    if page == 3 { paint_identity(c) }
+    else if page == 4 { paint_guide(c) }
+    else if empty_page(hw) { paint_home(c) }
+    else { paint_form(c, page == 2) }
+}
+
+priv fn paint_window(hwnd: u64) needs { Host } {
+    let ps = Paint {}
+    let dc = Host.begin(hwnd, mut ps)
+    if dc == 0 { return }
+    defer { let _ = Host.end(hwnd, ps) }
+    let scale = scale_of(hwnd)
+    let w = px(scale, WIDTH)
+    let h = px(scale, HEIGHT)
+    let buffer = Host.memory_dc(dc)
+    let bitmap = Host.bitmap(dc, w, h)
+    if buffer != 0 && bitmap != 0 {
+        let prev = Host.select(buffer, bitmap)
+        paint_background(Canvas { hwnd, dc: buffer, scale })
+        let _ = Host.blit(dc, 0, 0, w, h, buffer, 0, 0, 0x00cc0020)
+        let _ = Host.select(buffer, prev)
+    } else { paint_background(Canvas { hwnd, dc, scale }) }
+    if bitmap != 0 { let _ = Host.free(bitmap) }
+    if buffer != 0 { let _ = Host.free_dc(buffer) }
+}

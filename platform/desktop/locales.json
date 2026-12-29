@@ -1,0 +1,218 @@
+{
+  "Language": [
+    "Idioma",
+    "Language",
+    "言語",
+    "Idioma",
+    "语言",
+    "Язык"
+  ],
+  "DesktopTitle": [
+    "Parches binarios",
+    "Binary patches",
+    "バイナリパッチ",
+    "Patches binários",
+    "二进制补丁",
+    "Двоичные патчи"
+  ],
+  "LocalKey": [
+    "Tu clave se guarda cifrada en ~/.ares. Conserva una copia privada y recuerda la contraseña.",
+    "Your key is encrypted in ~/.ares. Keep a private backup and remember your passphrase.",
+    "鍵は ~/.ares に暗号化して保存されます。安全な場所にバックアップし、パスフレーズを忘れないでください。",
+    "Sua chave é criptografada em ~/.ares. Guarde uma cópia privada e lembre-se da senha.",
+    "密钥加密保存在 ~/.ares 中。请私下备份并牢记密码。",
+    "Ключ хранится в зашифрованном виде в ~/.ares. Сохраните закрытую копию и запомните пароль."
+  ],
+  "PasswordMismatch": [
+    "Comprueba la longitud y que ambas contraseñas coincidan.",
+    "Check the length and make sure both passphrases match.",
+    "長さと入力内容が一致しているか確認してください。",
+    "Verifique o comprimento e se as senhas são iguais.",
+    "请检查密码长度和两次输入是否一致。",
+    "Проверьте длину и совпадение паролей."
+  ],
+  "ShowId": [
+    "Mostrar mi ID",
+    "Show my ID",
+    "ID を表示",
+    "Mostrar meu ID",
+    "显示我的 ID",
+    "Показать мой ID"
+  ],
+  "Unlock": [
+    "Desbloquear",
+    "Unlock",
+    "ロック解除",
+    "Desbloquear",
+    "解锁",
+    "Разблокировать"
+  ],
+  "Security": [
+    "Comprueba el ID o el SHA-256 por un canal independiente. Una firma válida no garantiza que el archivo sea seguro.",
+    "Check the ID or SHA-256 through a separate channel. A valid signature cannot guarantee safe content.",
+    "別の経路で ID または SHA-256 を確認してください。正しい署名はファイルの安全性を保証しません。",
+    "Confirme o ID ou o SHA-256 por outro canal. A assinatura válida não garante conteúdo seguro.",
+    "请通过独立渠道核实 ID 或 SHA-256。有效签名不能保证文件安全。",
+    "Проверьте ID или SHA-256 по независимому каналу. Верная подпись не гарантирует безопасность файла."
+  ],
+  "UseCases": [
+    "Traducciones de juegos, imágenes de disco, vídeos y otros archivos binarios.",
+    "Game translations, disk images, video and other binary files.",
+    "ゲームの翻訳、ディスクイメージ、動画などのバイナリファイルに対応。",
+    "Traduções de jogos, imagens de disco, vídeos e outros arquivos binários.",
+    "适用于游戏汉化、磁盘镜像、视频和其他二进制文件。",
+    "Переводы игр, образы дисков, видео и другие двоичные файлы."
+  ],
+  "EngineMismatch": [
+    "No se pudo comprobar el motor de Ares. Vuelve a extraer el paquete completo.",
+    "The Ares engine could not be verified. Extract the complete package again.",
+    "Ares エンジンを検証できません。パッケージ全体をもう一度展開してください。",
+    "Não foi possível verificar o mecanismo do Ares. Extraia o pacote completo novamente.",
+    "无法验证 Ares 引擎。请重新解压完整软件包。",
+    "Не удалось проверить модуль Ares. Извлеките весь пакет заново."
+  ],
+  "WorkerError": [
+    "La operación no terminó correctamente.",
+    "The operation did not finish successfully.",
+    "処理が正常に終了しませんでした。",
+    "A operação não terminou corretamente.",
+    "操作未正常完成。",
+    "Не удалось завершить операцию."
+  ],
+  "Starting": [
+    "Preparando…",
+    "Preparing…",
+    "準備中…",
+    "Preparando…",
+    "正在准备…",
+    "Подготовка…"
+  ],
+  "Stopping": [
+    "Cancelando…",
+    "Cancelling…",
+    "中止しています…",
+    "Cancelando…",
+    "正在取消…",
+    "Отмена…"
+  ],
+  "SelectPatchHint": [
+    "Elige un parche .ares o .xdelta",
+    "Choose an .ares or .xdelta patch",
+    "パッチ (.ares または .xdelta) を選択",
+    "Escolha um patch .ares ou .xdelta",
+    "选择 .ares 或 .xdelta 补丁",
+    "Выберите патч .ares или .xdelta"
+  ],
+  "NoOverwrite": [
+    "Elige un archivo nuevo. El original se conserva.",
+    "Choose a new file. The original is preserved.",
+    "新しい保存先を選んでください。元のファイルは保持されます。",
+    "Escolha um novo arquivo. O original será mantido.",
+    "请选择新文件。原文件将保留。",
+    "Выберите новый файл. Оригинал сохранится."
+  ],
+  "HashLabel": [
+    "SHA-256 del resultado",
+    "Output SHA-256",
+    "出力の SHA-256",
+    "SHA-256 do resultado",
+    "结果 SHA-256",
+    "SHA-256 результата"
+  ],
+  "PatchDigest": [
+    "SHA-256 del parche",
+    "Patch SHA-256",
+    "パッチの SHA-256",
+    "SHA-256 do patch",
+    "补丁 SHA-256",
+    "SHA-256 патча"
+  ],
+  "IdentityInfo": [
+    "Usa la misma identidad al publicar nuevas versiones. Ares solo solicita la contraseña para firmar o mostrar tu ID.",
+    "Keep the same identity for each release. Ares asks for the passphrase when you sign or view your ID.",
+    "更新の公開には同じ ID を使用してください。パスフレーズは署名または ID 表示に使用します。",
+    "Mantenha a identidade ao publicar atualizações. Ares pede sua senha para assinar ou mostrar seu ID.",
+    "发布更新时请使用同一身份。Ares 在签名或显示 ID 时需要密码。",
+    "Используйте один ключ для обновлений. Пароль нужен для подписи и просмотра ID."
+  ],
+  "ClassicOnly": [
+    "Usar identidad clásica (solo ESP256)",
+    "Use classic identity (ESP256 only)",
+    "従来の ID を使用 (ESP256 のみ)",
+    "Usar identidade clássica (somente ESP256)",
+    "使用经典身份（仅 ESP256）",
+    "Классический ключ (только ESP256)"
+  ],
+  "HybridDefault": [
+    "Firma híbrida predeterminada",
+    "Default hybrid signature",
+    "標準のハイブリッド署名",
+    "Assinatura híbrida padrão",
+    "默认混合签名",
+    "Гибридная подпись по умолчанию"
+  ],
+  "Keyboard": [
+    "Atajos de teclado",
+    "Keyboard shortcuts",
+    "キーボードショートカット",
+    "Atalhos de teclado",
+    "快捷键",
+    "Сочетания клавиш"
+  ],
+  "Ready": [
+    "Arrastra el parche y su original, o elígelos abajo.",
+    "Drop the patch and its original here, or select them below.",
+    "パッチと元のファイルをここにドロップするか、下で選択します。",
+    "Arraste o patch e o original ou selecione-os abaixo.",
+    "拖入补丁和原文件，或在下方选择。",
+    "Перетащите патч и оригинал сюда или выберите их ниже."
+  ],
+  "Quit": [
+    "Salir de Ares",
+    "Quit Ares",
+    "Ares を終了",
+    "Sair do Ares",
+    "退出 Ares",
+    "Завершить Ares"
+  ],
+  "Edit": [
+    "Edición",
+    "Edit",
+    "編集",
+    "Editar",
+    "编辑",
+    "Правка"
+  ],
+  "Cut": [
+    "Cortar",
+    "Cut",
+    "カット",
+    "Recortar",
+    "剪切",
+    "Вырезать"
+  ],
+  "Copy": [
+    "Copiar",
+    "Copy",
+    "コピー",
+    "Copiar",
+    "复制",
+    "Копировать"
+  ],
+  "Paste": [
+    "Pegar",
+    "Paste",
+    "ペースト",
+    "Colar",
+    "粘贴",
+    "Вставить"
+  ],
+  "SelectAll": [
+    "Seleccionar todo",
+    "Select All",
+    "すべて選択",
+    "Selecionar tudo",
+    "全选",
+    "Выбрать всё"
+  ]
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "ares"
+    version: "0.4.1"
+    entry: "ares.main"
+}

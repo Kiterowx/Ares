@@ -1,0 +1,50 @@
+namespace ares
+
+@derive(Copy)
+priv struct Progress { hwnd: u64 = 0, stop: u64 = 0, terminal: bool = false, events: bool = false }
+
+priv fn dispatch(m: Message, hwnd: u64) needs { Host } {
+    let entry = m
+    if Host.dialog(hwnd, mut entry) == 0 {
+        let _ = Host.translate(m)
+        let _ = Host.dispatch(m)
+    }
+}
+
+priv fn report(ui: Progress, label: Phrase, pos: u64, total: u64) needs { Host } fails { Issue } {
+    if ui.terminal {
+        if Host.cancelled() != 0 { fail issue(.Cancelled) }
+        if ui.events { Host.progress(stage_number(label), pos, total) }
+        return
+    }
+    if ui.stop != 0 && Host.wait(ui.stop, 0) != 258 { fail issue(.Cancelled) }
+    let hw = ui.hwnd
+    if hw == 0 { return }
+    let ticks = Host.ticks()
+    if pos == 0 || pos == total || ticks >= prop(hw, "refresh") + 45 {
+        let m = Message {}
+        while Host.peek(mut m, 0, 0, 0, 1) != 0 {
+            if m.msg == 0x12 || (m.msg == 0x100 && m.wp == 27) { store(hw, "cancel", 1) }
+            else if m.msg == 0x8002 { Host.drop_end(m.wp) }
+            else if m.msg != 0x8001 { dispatch(m, hw) }
+        }
+        if prop(hw, "cancel") != 0 { fail issue(.Cancelled) }
+        let v: u64 = if total == 0 || pos >= total { 1000 } else if total > 0x003fffffffffffff {
+            pos / (total / 1000 + 1)
+        } else { pos * 1000 / total }
+        store(hw, "refresh", ticks)
+        store(hw, "progress", v)
+        let percent = v / 10
+        status(hw, "${tr(hw, label)}   ·   $percent %", 0)
+    }
+}
+
+priv fn busy(hwnd: u64, active: bool) needs { Host } {
+    if active { set_text(hwnd, 256, "") }
+    store(hwnd, "busy", if active { 1 } else { 0 })
+    store(hwnd, "cancel", 0)
+    store(hwnd, "progress", 0)
+    store(hwnd, "refresh", 0)
+    layout(hwnd)
+    if !active { let _ = Host.focus(item(hwnd, 230)) }
+}

@@ -1,0 +1,451 @@
+namespace ares
+
+priv const MAGIC: [u8; 8] = [65, 82, 69, 83, 13, 10, 26, 10]
+
+priv fn is_ares(file: File) -> bool needs { Host } fails { Issue } {
+    if file.size < 8 { return false }
+    let magic = std.bytes.Bytes.new()
+    read_at(file, 0, 8, mut magic)?
+    same(magic, MAGIC)
+}
+
+priv fn signed_info(file: File) -> Verified needs { Host } fails { Issue } {
+    if file.size < 17 || !is_ares(file)? { fail format_error() }
+    let b = std.bytes.Bytes.new()
+    read_at(file, file.size - 4, 4, mut b)?
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    if n == 0 || n > 16384 || n > file.size - 17 { fail format_error() }
+    read_at(file, file.size - 4 - n, n, mut b)?
+    let info = authenticate(b)?
+    if info.manifest.delta.size != file.size - 12 - n { fail format_error() }
+    move info
+}
+
+priv fn authorize(signer_id: str, expected: str) fails { Issue } {
+    let id = std.text.trim(expected)
+    if id.is_empty() { fail issue(.NeedId) }
+    if id != signer_id { fail issue(.WrongId) }
+}
+
+priv fn checked_header(patch: File, m: Manifest, buffer: bool, ui: Progress) -> Header needs { Host } fails { Issue } {
+    let end = 8 + m.delta.size
+    let data = std.bytes.Bytes.new()
+    let sum = if buffer && m.version == 2 && m.delta.size <= 32 * MIB {
+        report(ui, .CheckingPatch, 0, m.delta.size)?
+        read_at(patch, 0, end, mut data)?
+        sha256(data.view_of()[8..])?
+    } else {
+        let real = fingerprint(patch, 8, m.delta.size, ui, .CheckingPatch)?
+        move real.sha
+    }
+    if !same(sum, m.delta.sha) { fail issue(.DeltaChanged) }
+    if data.is_empty() { return signed_header(patch, end, m.version)? }
+    if end < 13 || !same(data.view_of()[..8], MAGIC) || !same(data.view_of()[8..13], COMPACT_MAGIC) { fail format_error() }
+    Header { first: 13, secondary: 0, compact: true, payload: move data }
+}
+
+priv fn check_base(base: File, original: Fingerprint, ui: Progress) needs { Host } fails { Issue } {
+    if base.size != original.size { fail issue(.WrongBaseSize) }
+    let real = fingerprint(base, 0, base.size, ui, .CheckingBase)?
+    if !same(real.sha, original.sha) { fail issue(.WrongBase) }
+}
+
+priv fn check_result(actual: Fingerprint, expected: Fingerprint) fails { Issue } {
+    if actual.size != expected.size || !same(actual.sha, expected.sha) {
+        fail issue(.WrongOutput)
+    }
+}
+
+priv struct Outcome {
+    size: u64
+    sha: str
+    id: str = ""
+    artifact_sha: str = ""
+    base_sha: str = ""
+}
+
+priv struct AuthorFiles { base: File, target: File }
+
+priv fn author_files(original: str, updated: str) -> AuthorFiles needs { Host } fails { Issue } {
+    let base = input(original)?
+    errdefer close_file(base.h)
+    let target = input(updated)?
+    AuthorFiles { base, target }
+}
+
+priv fn release_author_files(files: AuthorFiles) needs { Host } {
+    close_file(files.target.h)
+    close_file(files.base.h)
+}
+
+priv fn create_patch(files: AuthorFiles, original: str, updated: str, output: str, keys: Signer, policy: Policy, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host } fails { Issue } {
+    let signed = keys.ec != 0
+    if signed && !std.text.ascii_lower_str(output).ends_with(".ares") { fail issue(.AresExtension) }
+    if !signed && !raw_name(output) { fail issue(.RawExtension) }
+    let source_name = file_name(original)?
+    let result_name = file_name(updated)?
+    let dest = absolute(output)?
+    let base = files.base
+    let target = files.target
+    stable(base)?
+    stable(target)?
+    check_author_target(target, updated, policy)?
+    let zone = std.num.max(download_zone(base, original)?, download_zone(target, updated)?)
+    let h = temporary(dest, zone, false)?
+    errdefer discard(h)
+    if signed { write_all(h, MAGIC)? }
+    let hash = hash_begin()?
+    defer hash_drop(hash)
+    let sink = FrameSink { h, hash }
+    let pair = encode(base, target, sink, signed, ui)?
+    compare_hash(pair.base, policy.base_sha, .WrongBase)?
+    compare_hash(pair.target, policy.target_sha, .WrongOutput)?
+    finish_patch(sink, dest, source_name, result_name, pair, keys, base, target, File { h: 0, size: 0 }, 0, ui)?
+}
+
+priv fn unchanged_inputs(base: File, target: File, imported: File) needs { Host } fails { Issue } {
+    stable(base)?
+    stable(target)?
+    if imported.h != 0 { stable(imported)? }
+}
+
+priv fn staged_delta(sink: FrameSink, file: File, start: u64, prefix: [u8], envelope: u64, ui: Progress) -> Fingerprint needs { Host } fails { Issue } {
+    let frames = hash_begin()?
+    defer hash_drop(frames)
+    let delta = hash_begin()?
+    defer hash_drop(delta)
+    let block = std.bytes.Bytes.new()
+    if start != 0 {
+        if !is_ares(file)? { fail issue(.DeltaChanged) }
+        absorb(envelope, MAGIC)?
+    }
+    read_at(file, start, prefix.len(), mut block)?
+    if !same(block, prefix) { fail issue(.DeltaChanged) }
+    absorb(envelope, block)?
+    absorb(delta, block)?
+    let pos = start + block.len()
+    while pos < file.size {
+        report(ui, .CheckingPatch, pos, file.size)?
+        let count = std.num.min(file.size - pos, 4 * MIB)
+        read_at(file, pos, count, mut block)?
+        absorb(frames, block)?
+        absorb(delta, block)?
+        absorb(envelope, block)?
+        pos += count
+    }
+    if !same(digest(frames)?, digest(sink.hash)?) { fail issue(.DeltaChanged) }
+    Fingerprint { size: file.size - start, sha: digest(delta)? }
+}
+
+priv fn finish_patch(sink: FrameSink, dest: str, source_name: str, result_name: str, pair: Pair, keys: Signer,
+                     base: File, target: File, imported: File, secondary: u8, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host } fails { Issue } {
+    let h = sink.h
+    sync_file(h)?
+    let end = file_size(h)?
+    let file = File { h, size: end }
+    let id = ""
+    let signed = keys.ec != 0
+    let start: u64 = if signed { 8 } else { 0 }
+    unchanged_inputs(base, target, imported)?
+    let envelope = hash_begin()?
+    defer hash_drop(envelope)
+    let prefix = vcd_prefix(secondary)
+    if pair.version == 2 {
+        prefix.clear()
+        prefix.push_bytes(COMPACT_MAGIC)
+    }
+    let delta = staged_delta(sink, file, start, prefix, envelope, ui)?
+    let head = if signed { signed_header(file, end, pair.version)? } else { header(file, 0, end)? }
+    let decoded = decode(base, file, head, end, target.size, Output {}, ui)?
+    check_result(decoded, pair.target)?
+    check_base(base, pair.base, ui)?
+    let reference = fingerprint(target, 0, target.size, ui, .CheckingTarget)?
+    check_result(reference, pair.target)?
+    unchanged_inputs(base, target, imported)?
+    let size = end
+    if keys.ec != 0 {
+        let current = fingerprint(file, start, delta.size, ui, .Signing)?
+        if file_size(h)? != end || !same(current.sha, delta.sha) { fail issue(.DeltaChanged) }
+        let m = Manifest {
+            version: pair.version
+            author: identity(keys)?
+            base: pair.base.clone(), target: pair.target.clone(), delta: move delta
+            base_name: source_name.clone(), target_name: result_name.clone()
+        }
+        unchanged_inputs(base, target, imported)?
+        check_program()?
+        let body = signed_manifest(m, keys)?
+        let n = body.len()
+        body.push_u32_le(n.to_u32())
+        absorb(envelope, body)?
+        seek(h, end)?
+        write_all(h, body)?
+        sync_file(h)?
+        size = end + n + 4
+        let completed = File { h, size }
+        let info = signed_info(completed)?
+        let _ = checked_header(completed, info.manifest, false, ui)?
+        check_result(info.manifest.base, pair.base)?
+        check_result(info.manifest.target, pair.target)?
+        id = author_id(m.author)?
+        authorize(info.id, id)?
+    }
+    if file_size(h)? != size { fail issue(.WrongLength) }
+    let expected = digest(envelope)?
+    let artifact = fingerprint(File { h, size }, 0, size, ui, .CheckingDisk)?
+    if !same(artifact.sha, expected) { fail issue(.DeltaChanged) }
+    report(ui, .SavingPatch, size, size)?
+    if !signed { check_program()? }
+    unchanged_inputs(base, target, imported)?
+    publish(h, dest, size)?
+    Outcome { size, sha: std.enc.hex_str(pair.target.sha), id, artifact_sha: std.enc.hex_str(artifact.sha),
+              base_sha: std.enc.hex_str(pair.base.sha) }
+}
+
+priv struct PatchJob { original: str, patch: str, destination: str, policy: Policy = Policy {} }
+
+priv fn import_delta(files: AuthorFiles, patch: File, job: PatchJob, reference: str, keys: Signer, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host } fails { Issue } {
+    if keys.ec == 0 || std.text.ascii_lower_str(job.patch).ends_with(".ares") { fail format_error() }
+    if !std.text.ascii_lower_str(job.destination).ends_with(".ares") { fail issue(.AresExtension) }
+    let source_name = file_name(job.original)?
+    let target_name = file_name(reference)?
+    let dest = absolute(job.destination)?
+    let base = files.base
+    let target = files.target
+    unchanged_inputs(base, target, patch)?
+    check_author_target(target, reference, job.policy)?
+    check_patch_file(patch, job.policy, ui)?
+    let head = header(patch, 0, patch.size)?
+    let zone = std.num.max(download_zone(patch, job.patch)?, download_zone(target, reference)?)
+    let h = temporary(dest, std.num.max(zone, download_zone(base, job.original)?), false)?
+    errdefer discard(h)
+    let expected = fingerprint(target, 0, target.size, ui, .CheckingTarget)?
+    compare_hash(expected, job.policy.target_sha, .WrongReference)?
+    let actual = decode(base, patch, head, patch.size, target.size, Output {}, ui)?
+    if !same(actual.sha, expected.sha) { fail issue(.WrongReference) }
+    let source = fingerprint(base, 0, base.size, ui, .CheckingBase)?
+    compare_hash(source, job.policy.base_sha, .WrongBase)?
+    let pair = Pair { base: move source, target: move expected }
+    write_all(h, MAGIC)?
+    write_all(h, vcd_prefix(head.secondary))?
+    let hash = hash_begin()?
+    defer hash_drop(hash)
+    let sink = FrameSink { h, hash }
+    let buf = std.bytes.Bytes.new()
+    let at = head.first
+    while at < patch.size {
+        report(ui, .Importing, at, patch.size)?
+        let n = std.num.min(patch.size - at, WINDOW)
+        read_at(patch, at, n, mut buf)?
+        put_frame_bytes(sink, buf)?
+        at += n
+    }
+    finish_patch(sink, dest, source_name, target_name, pair, keys, base, target, patch, head.secondary, ui)?
+}
+
+priv fn apply_signed(job: PatchJob, expected: str, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    let patch = input(job.patch)?
+    defer close_file(patch.h)
+    check_patch_file(patch, job.policy, ui)?
+    let info = signed_info(patch)?
+    authorize(info.id, expected)?
+    let base = input(job.original)?
+    defer close_file(base.h)
+    let dest = absolute(job.destination)?
+    let m = info.manifest
+    check_limit(m.target.size, job.policy.limit)?
+    compare_hash(m.base, job.policy.base_sha, .WrongBase)?
+    compare_hash(m.target, job.policy.target_sha, .WrongOutput)?
+    check_space(dest, m.target.size)?
+    let zone = std.num.max(download_zone(patch, job.patch)?, download_zone(base, job.original)?)
+    let large = m.target.size >= 32 * MIB
+    let parallel = large && std.tasks.Tasks.width() >= 4
+    let head = checked_header(patch, m, parallel, ui)?
+    let output = Output { h: temporary(dest, zone, large)? }
+    errdefer discard(output.h)
+    let actual = checked_decode(base, patch, head, m, output, ui)?
+    check_result(actual, m.target)?
+    confirm_output(output.h, dest, actual, true, job.policy, ui)?
+    report(ui, .SavingResult, actual.size, actual.size)?
+    stable(base)?
+    stable(patch)?
+    publish(output.h, dest, actual.size)?
+    Outcome { size: actual.size, sha: std.enc.hex_str(actual.sha), id: info.id }
+}
+
+priv fn apply_legacy(job: PatchJob, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host } fails { Issue } {
+    if std.text.ascii_lower_str(job.patch).ends_with(".ares") { fail format_error() }
+    let patch = input(job.patch)?
+    defer close_file(patch.h)
+    check_patch_file(patch, job.policy, ui)?
+    let head = header(patch, 0, patch.size)?
+    if job.policy.target_sha.is_empty() && !job.policy.allow_unsigned { fail issue(.HashRequired) }
+    if !job.policy.target_sha.is_empty() { let _ = normalized_hash(job.policy.target_sha)? }
+    let size = limited_size(patch, head, patch.size, job.policy.limit, ui)?
+    let base = input(job.original)?
+    defer close_file(base.h)
+    let dest = absolute(job.destination)?
+    check_space(dest, size)?
+    check_raw_base(base, job.policy, ui)?
+    let zone = std.num.max(download_zone(patch, job.patch)?, download_zone(base, job.original)?)
+    let h = temporary(dest, zone, size >= 32 * MIB)?
+    errdefer discard(h)
+    let actual = decode(base, patch, head, patch.size, size, Output { h }, ui)?
+    confirm_output(h, dest, actual, false, job.policy, ui)?
+    report(ui, .SavingResult, actual.size, actual.size)?
+    stable(base)?
+    stable(patch)?
+    publish(h, dest, size)?
+    Outcome { size, sha: std.enc.hex_str(actual.sha) }
+}
+
+@derive(Copy)
+priv struct ExportStream { h: u64, hash: u64, limit: u64, sent: u64 = 0 }
+
+priv fn vcd_prefix(secondary: u8) -> std.bytes.Bytes {
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes([0xd6, 0xc3, 0xc4, 0])
+    if secondary == 0 { prefix.push_byte(0) }
+    else {
+        prefix.push_byte(1)
+        prefix.push_byte(secondary)
+    }
+    move prefix
+}
+
+priv fn emit_export(mut stream: ExportStream, chunk: [u8]) needs { Host } fails { Issue } {
+    if chunk.len() > stream.limit - stream.sent { fail issue(.LimitExceeded) }
+    absorb(stream.hash, chunk)?
+    write_all(stream.h, chunk)?
+    stream.sent += chunk.len()
+}
+
+priv fn export_compact(patch: File, head: Header, m: Manifest, mut stream: ExportStream, ui: Progress) needs { std.tasks.Tasks, Host } fails { Issue } {
+    emit_export(mut stream, vcd_prefix(0))?
+    let end = 8 + m.delta.size
+    let cur = head.first
+    let total: u64 = 0
+    let windows: u64 = 0
+    let meta = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    if cur >= end { fail invalid_delta() }
+    while cur < end {
+        if windows >= MAX_WINDOWS { fail issue(.LimitExceeded) }
+        windows += 1
+        report(ui, .Exporting, cur, end)?
+        let w = frame(patch, cur, end, mut meta, head)?
+        if w.offset > m.base.size || w.span > m.base.size - w.offset || w.target > m.target.size - total { fail invalid_delta() }
+        read_at(patch, w.from, w.size, mut buf)?
+        let bytes = buf.view_of()
+        let s = section_layout(w, bytes, head)?
+        if s.flags == 0 {
+            if s.split - s.start > w.target { fail invalid_delta() }
+            emit_export(mut stream, meta.view_of()[..w.from - cur])?
+            emit_export(mut stream, buf)?
+        } else {
+            let parts = unpack_frame(bytes, s, w.target)?
+            let prefix = frame_header(w.offset, w.span, w.target, s.adler, 0, parts.data, parts.inst, parts.addr)
+            emit_export(mut stream, prefix)?
+            emit_export(mut stream, parts.data)?
+            emit_export(mut stream, parts.inst)?
+            emit_export(mut stream, parts.addr)?
+        }
+        total += w.target
+        cur = w.from + w.size
+    }
+    if total != m.target.size { fail invalid_delta() }
+}
+
+priv fn export_delta(path: str, output: str, expected: str, policy: Policy, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host } fails { Issue } {
+    let patch = input(path)?
+    defer close_file(patch.h)
+    check_patch_file(patch, policy, ui)?
+    let limit = policy.limit
+    let info = signed_info(patch)?
+    authorize(info.id, expected)?
+    let dest = absolute(output)?
+    if !raw_name(output) { fail issue(.RawExtension) }
+    let n = info.manifest.delta.size
+    check_limit(info.manifest.target.size, limit)?
+    check_limit(n, limit)?
+    check_space(dest, n)?
+    let head = checked_header(patch, info.manifest, false, ui)?
+    let h = temporary(dest, download_zone(patch, path)?, false)?
+    errdefer discard(h)
+    let hash = hash_begin()?
+    defer hash_drop(hash)
+    let stream = ExportStream { h, hash, limit }
+    if info.manifest.version == 2 {
+        export_compact(patch, head, info.manifest, mut stream, ui)?
+    } else {
+        let original = hash_begin()?
+        defer hash_drop(original)
+        let buf = std.bytes.Bytes.new()
+        read_at(patch, 8, head.first - 8, mut buf)?
+        absorb(original, buf)?
+        emit_export(mut stream, vcd_prefix(head.secondary))?
+        let at = head.first - 8
+        while at < n {
+            report(ui, .Exporting, at, n)?
+            let count = std.num.min(WINDOW, n - at)
+            read_at(patch, 8 + at, count, mut buf)?
+            absorb(original, buf)?
+            emit_export(mut stream, buf)?
+            at += count
+        }
+        if !same(digest(original)?, info.manifest.delta.sha) { fail issue(.DeltaChanged) }
+    }
+    let sha = digest(hash)?
+    sync_file(h)?
+    let size = file_size(h)?
+    if size != stream.sent { fail issue(.WrongLength) }
+    let staged = File { h, size }
+    let plain = header(staged, 0, size)?
+    if limited_size(staged, plain, size, limit, ui)? != info.manifest.target.size { fail invalid_delta() }
+    let stored = fingerprint(staged, 0, size, ui, .CheckingExport)?
+    if !same(stored.sha, sha) { fail issue(.DeltaChanged) }
+    report(ui, .SavingPatch, size, size)?
+    stable(patch)?
+    publish(h, dest, size)?
+    Outcome { size, sha: std.enc.hex_str(sha), id: info.id }
+}
+
+priv fn verify_policy(path: str, original: str, expected: str, legacy: bool, policy: Policy, ui: Progress) -> Outcome needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    let patch = input(path)?
+    defer close_file(patch.h)
+    if legacy {
+        if std.text.ascii_lower_str(path).ends_with(".ares") { fail format_error() }
+        if original.is_empty() { fail issue(.NeedBase) }
+        let base = input(original)?
+        defer close_file(base.h)
+        let head = header(patch, 0, patch.size)?
+        let size = limited_size(patch, head, patch.size, policy.limit, ui)?
+        let patch_sum = verified_patch_hash(patch, policy, ui)?
+        let source = fingerprint(base, 0, base.size, ui, .CheckingBase)?
+        compare_hash(source, policy.base_sha, .WrongBase)?
+        let actual = decode(base, patch, head, patch.size, size, Output {}, ui)?
+        compare_hash(actual, policy.target_sha, .WrongOutput)?
+        stable(base)?
+        stable(patch)?
+        return Outcome { size, sha: std.enc.hex_str(actual.sha), artifact_sha: patch_sum, base_sha: std.enc.hex_str(source.sha) }
+    }
+    let info = signed_info(patch)?
+    authorize(info.id, expected)?
+    let m = info.manifest
+    check_limit(m.target.size, policy.limit)?
+    compare_hash(m.base, policy.base_sha, .WrongBase)?
+    compare_hash(m.target, policy.target_sha, .WrongOutput)?
+    let buffer = !original.is_empty() && m.target.size >= 32 * MIB && std.tasks.Tasks.width() >= 4
+    let patch_sum = verified_patch_hash(patch, policy, ui)?
+    let head = checked_header(patch, m, buffer, ui)?
+    if !original.is_empty() {
+        let base = input(original)?
+        defer close_file(base.h)
+        let actual = checked_decode(base, patch, head, m, Output {}, ui)?
+        check_result(actual, m.target)?
+        stable(base)?
+    } else if limited_size(patch, head, 8 + m.delta.size, policy.limit, ui)? != m.target.size { fail invalid_delta() }
+    stable(patch)?
+    Outcome { size: m.target.size, sha: std.enc.hex_str(m.target.sha), id: info.id,
+              artifact_sha: patch_sum, base_sha: std.enc.hex_str(m.base.sha) }
+}

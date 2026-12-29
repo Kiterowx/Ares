@@ -1,0 +1,112 @@
+namespace ares
+
+priv const DEFAULT_LIMIT: u64 = 64 * 1024 * MIB
+priv const MAX_WINDOWS: u64 = 1048576
+
+@derive(Copy)
+priv struct Output { h: u64 = 0 }
+
+priv struct Policy {
+    limit: u64 = DEFAULT_LIMIT
+    base_sha: str = ""
+    target_sha: str = ""
+    patch_sha: str = ""
+    allow_unsigned: bool = false
+    allow_active: bool = false
+}
+
+priv fn normalized_hash(text: str) -> str fails { Issue } {
+    let lower = std.text.ascii_lower_str(std.text.trim(text))
+    if lower.len() != 64 || !std.enc.is_lower_hex(lower) { fail issue(.InvalidHash) }
+    lower
+}
+
+priv fn compare_hash(actual: Fingerprint, expected: str, error: Phrase) fails { Issue } {
+    if !expected.is_empty() && normalized_hash(expected)? != std.enc.hex_str(actual.sha) {
+        fail issue(error)
+    }
+}
+
+priv fn check_limit(size: u64, limit: u64) fails { Issue } {
+    if size > limit || limit > 0x7fffffffffffffff { fail issue(.LimitExceeded) }
+}
+
+priv fn check_raw_base(base: File, policy: Policy, ui: Progress) needs { Host } fails { Issue } {
+    if policy.base_sha.is_empty() { return }
+    let actual = fingerprint(base, 0, base.size, ui, .CheckingBase)?
+    compare_hash(actual, policy.base_sha, .WrongBase)?
+}
+
+priv fn check_patch_file(patch: File, policy: Policy, ui: Progress) needs { Host } fails { Issue } {
+    if policy.patch_sha.is_empty() { return }
+    let _ = verified_patch_hash(patch, policy, ui)?
+}
+
+priv fn verified_patch_hash(patch: File, policy: Policy, ui: Progress) -> str needs { Host } fails { Issue } {
+    let actual = fingerprint(patch, 0, patch.size, ui, .CheckingPatch)?
+    compare_hash(actual, policy.patch_sha, .DeltaChanged)?
+    stable(patch)?
+    std.enc.hex_str(actual.sha)
+}
+
+priv fn raw_name(path: str) -> bool {
+    let ext = std.text.ascii_lower_str(path)
+    ext.ends_with(".xdelta") || ext.ends_with(".vcdiff") || ext.ends_with(".xdelta3") || ext.ends_with(".vcd")
+}
+
+priv fn active_name(path: str) -> bool {
+    let name = std.text.ascii_lower_str(leaf(path))
+    if name.starts_with(".") || name == "autorun.inf" || name == "desktop.ini" { return true }
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    if dot == name.len() { return false }
+    let ext = name[dot..]
+    for value in [".exe", ".com", ".bat", ".cmd", ".dll", ".ocx", ".sys", ".scr", ".cpl", ".msi",
+                  ".msp", ".msix", ".appx", ".hta", ".inf", ".reg", ".pif", ".lnk", ".url", ".scf",
+                  ".xll", ".xla", ".msc", ".msu", ".gadget", ".drv", ".application", ".vsto", ".ahk",
+                  ".search-ms", ".sct", ".chm", ".hlp", ".xbap", ".xhtml", ".xsl", ".ws", ".wsc",
+                  ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".wsf", ".wsh", ".js", ".jse", ".mjs",
+                  ".jar", ".class", ".apk", ".sh", ".bash", ".zsh", ".fish", ".command", ".desktop",
+                  ".run", ".appimage", ".app", ".pkg", ".dmg", ".deb", ".rpm", ".so", ".dylib",
+                  ".py", ".pyw", ".rb", ".pl", ".php", ".workflow", ".applescript", ".scpt",
+                  ".html", ".htm", ".svg", ".docm", ".xlsm", ".xlam", ".pptm", ".wasm", ".node",
+                  ".service", ".timer", ".bundle", ".plugin", ".osa", ".ipa", ".flatpak"] {
+        if ext == value { return true }
+    }
+    name.contains(".so.")
+}
+
+priv fn active_bytes(bytes: [u8]) -> bool {
+    if bytes.len() >= 2 && ((bytes[0] == 0x4d && bytes[1] == 0x5a) ||
+                            (bytes[0] == 0x23 && bytes[1] == 0x21)) { return true }
+    if bytes.len() < 4 { return false }
+    let magic = std.bytes.load_u32_be(bytes, 0)
+    magic == 0x7f454c46 || magic == 0xfeedface || magic == 0xfeedfacf ||
+        magic == 0xcefaedfe || magic == 0xcffaedfe || magic == 0xcafebabe ||
+        magic == 0xcafebabf || magic == 0xbebafeca || magic == 0xbfbafeca || magic == 0x0061736d ||
+        (magic == 0x4c000000 && bytes.len() >= 8 && std.bytes.load_u32_be(bytes, 4) == 0x01140200)
+}
+
+priv fn active_file(file: File, path: str) -> bool needs { Host } fails { Issue } {
+    if active_name(path) { return true }
+    let first = std.bytes.Bytes.new()
+    read_at(file, 0, std.num.min(file.size, 8), mut first)?
+    active_bytes(first)
+}
+
+priv fn check_author_target(target: File, path: str, policy: Policy) needs { Host } fails { Issue } {
+    check_limit(target.size, policy.limit)?
+    if !policy.allow_active && active_file(target, path)? { fail issue(.ActiveBlocked) }
+}
+
+priv fn confirm_output(h: u64, path: str, actual: Fingerprint, signed: bool, policy: Policy, ui: Progress) needs { Host } fails { Issue } {
+    compare_hash(actual, policy.target_sha, .WrongOutput)?
+    sync_file(h)?
+    let f = File { h, size: file_size(h)? }
+    if f.size != actual.size { fail issue(.WrongLength) }
+    if active_file(f, path)? {
+        if !signed && policy.target_sha.is_empty() { fail issue(.ActiveNeedsHash) }
+        if !policy.allow_active { fail issue(.ActiveBlocked) }
+    }
+    let disk = fingerprint(f, 0, f.size, ui, .CheckingDisk)?
+    check_result(disk, actual)?
+}

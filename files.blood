@@ -1,0 +1,248 @@
+namespace ares
+
+priv fn file_error(id: Phrase, path: str) -> Issue needs { Host } {
+    let os = Host.last_error()
+    if os == 39 || os == 112 || os == 1295 { return issue(.DiskFull) }
+    Issue { text: Notice { id, os, arg: path.clone() } }
+}
+
+priv fn io_error(id: Phrase) -> Issue needs { Host } { file_error(id, "") }
+
+priv fn from_wide(s: [u16]) -> str {
+    let n: u64 = 0
+    while n < s.len() && s[n] != 0 {
+        if s[n] >= 0xd800 && s[n] <= 0xdfff {
+            if s[n] > 0xdbff || n + 1 >= s.len() || s[n + 1] < 0xdc00 || s[n + 1] > 0xdfff { return "" }
+            n += 1
+        }
+        n += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(s[..n])
+}
+
+priv fn separator(c: u8) -> bool { c == 47 || c == 92 }
+
+priv fn file_path_valid(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 4 * 32767 || wide(path).len() > 32768 || separator(path.byte(n - 1)) { return false }
+    let at: u64 = 0
+    let unc = n >= 2 && separator(path.byte(0)) && separator(path.byte(1))
+    if unc { at = 2 }
+    else if n >= 2 && path.byte(1) == 58 {
+        let c = path.byte(0)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) || n < 3 || !separator(path.byte(2)) { return false }
+        at = 3
+    }
+    let index: u64 = 0
+    while at < n {
+        let start = at
+        while at < n && !separator(path.byte(at)) { at += 1 }
+        let s = path[start..at].clone()
+        if unc && index < 2 {
+            if !safe_name(s) { return false }
+            if index == 1 {
+                let share = std.text.ascii_lower_str(s)
+                if share == "pipe" || share == "mailslot" || share == "ipc$" { return false }
+            }
+        } else if !s.is_empty() && s != "." && s != ".." && !safe_name(s) { return false }
+        if at == n && (s == "." || s == "..") { return false }
+        index += 1
+        at += 1
+    }
+    !unc || index > 2
+}
+
+priv fn absolute(path: str) -> str needs { Host } fails { Issue } {
+    if path.is_empty() || path.contains("\0") { fail issue(.ChooseFile) }
+    if !file_path_valid(path) { fail issue(.BadPath) }
+    let buf = Vec.filled<u16>(32768, 0)
+    let n = Host.abs_path(wide(path), 32768, mut buf.view_of_mut(), 0)
+    if n == 0 || n >= 32768 { fail issue(.BadPath) }
+    let normalized = from_wide(buf)
+    if !file_path_valid(normalized) { fail issue(.BadPath) }
+    normalized
+}
+
+priv fn native_path(path: str) -> str {
+    if path.len() < 230 { return path.clone() }
+    if path.starts_with("\\\\") { return "\\\\?\\UNC\\${path[2..]}" }
+    "\\\\?\\$path"
+}
+
+priv fn exists(path: str) -> bool needs { Host } {
+    let name = absolute(path) catch { Issue {} => return false }
+    Host.attributes(wide(native_path(name))) != 0xffffffff
+}
+
+priv fn close_file(h: u64) needs { Host } { let _ = Host.close(h) }
+
+priv fn file_size(h: u64) -> u64 needs { Host } fails { Issue } {
+    let size: u64 = 0
+    if Host.file_size(h, mut size) == 0 { fail io_error(.SizeError) }
+    size
+}
+
+priv fn input(path: str) -> File needs { Host } fails { Issue } {
+    let file_path = absolute(path)?
+    let h = Host.open_file(wide(native_path(file_path)), 0x80000000, 1, 0, 3, 0x00200080, 0)
+    if h == std.u64.MAX { fail file_error(.OpenError, path) }
+    errdefer close_file(h)
+    let attrs: [u8; 8] = [0; 8]
+    if Host.file_type(h) != 1 || Host.attr_info(h, 9, mut attrs, 8) == 0 ||
+        std.bytes.load_u32_le(attrs, 0) & 0x410 != 0 { fail issue(.RegularFile) }
+    input_snapshot(h)?
+}
+
+priv fn input_snapshot(h: u64) -> File needs { Host } fails { Issue } {
+    let basic: [u8; 40] = [0; 40]
+    let info: [u8; 52] = [0; 52]
+    if Host.attr_info(h, 0, mut basic, 40) == 0 || Host.file_info(h, mut info) == 0 { fail io_error(.SizeError) }
+    File { h, size: file_size(h)?, written: std.bytes.load_u64_le(basic, 16), changed: std.bytes.load_u64_le(basic, 24),
+           volume: std.bytes.load_u32_le(info, 28), index: std.bytes.load_u64_le(info, 44) }
+}
+
+priv fn same_snapshot(a: File, b: File) -> bool {
+    a.size == b.size && a.written == b.written && a.changed == b.changed && a.volume == b.volume && a.index == b.index
+}
+
+priv fn seek(h: u64, at: u64) needs { Host } fails { Issue } {
+    if Host.seek(h, at, 0, 0) == 0 { fail io_error(.SeekError) }
+}
+
+priv fn read_exact(h: u64, mut dst: [u8]) needs { Host } fails { Issue } {
+    let i: u64 = 0
+    while i < dst.len() {
+        let n: u32 = 0
+        let count = std.num.min(dst.len() - i, 32 * MIB)
+        if Host.read(h, mut dst[i..], count.to_u32(), mut n, 0) == 0 { fail io_error(.ReadError) }
+        if n == 0 { fail issue(.Incomplete) }
+        i += n.to_u64()
+    }
+}
+
+priv fn write_all(h: u64, data: [u8]) needs { Host } fails { Issue } {
+    let i: u64 = 0
+    while i < data.len() {
+        let n: u32 = 0
+        let count = std.num.min(data.len() - i, 32 * MIB)
+        if Host.write(h, data[i..], count.to_u32(), mut n, 0) == 0 { fail io_error(.WriteError) }
+        if n == 0 { fail issue(.WriteIncomplete) }
+        i += n.to_u64()
+    }
+}
+
+priv fn download_zone(file: File, path: str) -> u32 needs { Host } fails { Issue } {
+    let name = native_path(absolute(path)?)
+    let stream = wide("${name}:Zone.Identifier")
+    let marker = Host.open_file(stream, 0x80000000, 1, 0, 3, 0x00200080, 0)
+    if marker == std.u64.MAX {
+        let error = Host.last_error()
+        if error == 2 { return 0 }
+        let flags: u32 = 0
+        if (error == 50 || error == 123) && Host.volume_info(file.h, 0, 0, 0, 0, mut flags, 0, 0) != 0 &&
+            flags & 0x40000 == 0 { return 0 }
+        fail issue(.ZoneRead)
+    }
+    defer close_file(marker)
+    let mark = input_snapshot(marker)?
+    if mark.volume != file.volume || mark.index != file.index {
+        let flags: u32 = 0
+        if Host.volume_info(file.h, 0, 0, 0, 0, mut flags, 0, 0) == 0 || flags & 0x40000 != 0 { fail issue(.ZoneRead) }
+    }
+    if mark.size == 0 || mark.size > 65536 { return 4 }
+    let bytes = std.bytes.Bytes.zeroed(mark.size)
+    read_exact(marker, mut bytes.slice_mut(0, mark.size))?
+    stable(mark)?
+    Host.parse_zone(mut bytes.slice_mut(0, mark.size), mark.size)
+}
+
+priv fn mark_zone(h: u64, path: str, zone: u32) needs { Host } fails { Issue } {
+    let flags: u32 = 0
+    if Host.volume_info(h, 0, 0, 0, 0, mut flags, 0, 0) == 0 || flags & 0x40000 == 0 {
+        fail issue(.ZoneUnavailable)
+    }
+    let stream = Host.open_file(wide("${path}:Zone.Identifier"), 0xc0000000, 7, 0, 1, 0x80, 0)
+    if stream == std.u64.MAX {
+        fail issue(.ZoneUnavailable)
+    }
+    defer close_file(stream)
+    let data = std.bytes.Bytes.new()
+    data.push_str("[ZoneTransfer]\r\nZoneId=$zone\r\n")
+    write_all(stream, data)?
+    if Host.flush(stream) == 0 { fail io_error(.ZoneWrite) }
+    let owner = input_snapshot(h)?
+    let mark = input_snapshot(stream)?
+    if owner.volume != mark.volume || owner.index != mark.index || mark.size != data.len() { fail issue(.ZoneWrite) }
+    let saved = std.bytes.Bytes.new()
+    read_at(mark, 0, mark.size, mut saved)?
+    if !same(saved, data) { fail issue(.ZoneWrite) }
+}
+
+priv fn temporary(dest: str, zone: u32, through: bool) -> u64 needs { Host } fails { Issue } {
+    let _ = file_name(dest)?
+    if exists(dest) { fail issue(.Exists) }
+    let dir = std.path.parent_in(.Windows, dest) ?? ""
+    if dir.is_empty() { fail issue(.ChooseFolder) }
+    let random = std.bytes.Bytes.zeroed(16)
+    if Host.random(0, mut random.slice_mut(0, 16), 16, 2) != 0 { fail issue(.TempName) }
+    let path = native_path(std.path.join_in(.Windows, dir, ".ares-${std.enc.hex_str(random)}.part"))
+    let flags: u32 = if through { 0x80000080 } else { 0x80 }
+    let h = Host.open_file(wide(path), 0xc0010000, 0, 0, 1, flags, 0)
+    if h == std.u64.MAX { fail io_error(.TempFile) }
+    errdefer discard(h)
+    if zone != 0 { mark_zone(h, path, zone)? }
+    h
+}
+
+priv fn reader_copy(h: u64) -> u64 needs { Host } { Host.reopen(h, 0x80000000, 1, 0) }
+
+priv fn stable(f: File) needs { Host } fails { Issue } {
+    let now = input_snapshot(f.h)?
+    if !same_snapshot(now, f) { fail issue(.InputChanged) }
+}
+
+priv fn sync_file(h: u64) needs { Host } fails { Issue } {
+    if Host.flush(h) == 0 { fail io_error(.FlushError) }
+}
+
+priv fn leaf(path: str) -> str { std.path.file_name_in(.Windows, path) ?? "" }
+
+priv fn check_space(dest: str, n: u64) needs { Host } fails { Issue } {
+    let folder = std.path.parent_in(.Windows, dest) ?? ""
+    let available: u64 = 0
+    if Host.space(wide(native_path(folder)), mut available, 0, 0) != 0 && available < n {
+        fail with_detail(.DiskRequired, "$n B")
+    }
+}
+
+priv fn discard(h: u64) needs { Host } {
+    let flag: [u8; 1] = [1]
+    let _ = Host.info(h, 4, flag, 1)
+    close_file(h)
+}
+
+priv fn publish(h: u64, dest: str, size: u64) needs { Host } fails { Issue } {
+    if Host.flush(h) == 0 { fail io_error(.FlushError) }
+    if file_size(h)? != size { fail issue(.WrongLength) }
+    let name = wide(native_path(dest))
+    let info = std.bytes.Bytes.zeroed(16)
+    info.push_u32_le(((name.len() - 1) * 2).to_u32())
+    for ch in name { info.push_u16_le(ch) }
+    if Host.info(h, 3, info, info.len().to_u32()) == 0 { fail io_error(.PublishError) }
+    close_file(h)
+}
+
+priv fn application_arguments() -> Vec<str> needs { Host } fails { Issue } {
+    let raw = Vec.filled<u16>(32768, 0)
+    let n = Host.arguments(mut raw.view_of_mut(), 32768)
+    if n < 0 || n > 32768 { fail issue(.BadArguments) }
+    let args = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..n.cast_unsigned().to_u64() {
+        if raw[i] == 0 {
+            args.push(std.utf16.utf16_to_utf8_lossy(raw.view_of()[start..i]))
+            start = i + 1
+        }
+    }
+    move args
+}

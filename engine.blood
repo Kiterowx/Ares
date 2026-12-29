@@ -1,0 +1,65 @@
+namespace ares
+
+priv const MIB: u64 = 1048576
+
+priv struct Notice { id: Phrase = .Empty, arg: str = "", os: u32 = 0 }
+priv struct Issue { text: Notice }
+
+priv fn issue(id: Phrase) -> Issue { Issue { text: Notice { id } } }
+
+priv fn with_detail(id: Phrase, detail: str) -> Issue {
+    Issue { text: Notice { id, arg: detail.clone() } }
+}
+
+priv fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+priv fn check_program() needs { Host } fails { Issue } {
+    if Host.image_ok() != 1 { fail issue(.ProgramChanged) }
+    let probe: [u8; 3] = [97, 98, 99]
+    if std.enc.hex_str(sha256(probe)?) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ||
+        std.compress.deflate.adler32(probe) != 0x024d0127 { fail issue(.ProgramChanged) }
+}
+
+@derive(Copy)
+priv struct File {
+    h: u64, size: u64
+    written: u64 = 0, changed: u64 = 0, volume: u32 = 0, index: u64 = 0
+}
+
+priv fn read_at(file: File, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { Host } fails { Issue } {
+    if at > file.size || len > file.size - at { fail issue(.ReadBeyond) }
+    dst.resize(len, 0)
+    seek(file.h, at)?
+    read_exact(file.h, mut dst.slice_mut(0, len))?
+}
+
+priv fn sha256(data: [u8]) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let h = hash_begin()?
+    defer hash_drop(h)
+    absorb(h, data)?
+    digest(h)?
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+priv fn stage_number(label: Phrase) -> u32 {
+    match label {
+        .CheckingPatch => 1
+        .CheckingBase => 2
+        .CheckingOutput => 3
+        .Applying => 4
+        .CheckingDisk => 5
+        .ReadingBase => 6
+        .Matching => 7
+        .Signing => 8
+        .Importing => 9
+        .Exporting => 10
+        .CheckingTarget => 11
+        .SavingPatch => 12
+        .CheckingExport => 13
+        .SavingResult => 14
+        _ => 0
+    }
+}

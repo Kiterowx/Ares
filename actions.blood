@@ -1,0 +1,233 @@
+namespace ares
+
+priv fn signing_identity(hwnd: u64) -> Signer needs { Host } fails { Issue } {
+    let keys = signer(false)?
+    if keys.ec != 0 { return keys }
+    if !confirm_identity(hwnd) { return Signer {} }
+    signer(true)?
+}
+
+priv fn author_consent(hwnd: u64, f: File, path: str) -> bool needs { Host } fails { Issue } {
+    if !active_file(f, path)? { return false }
+    if !confirm(hwnd, .RiskTitle, tr(hwnd, .AuthorRisk), .Create) { fail issue(.Cancelled) }
+    stable(f)?
+    true
+}
+
+priv fn publish_from_form(hwnd: u64, form: Form, ui: Progress) needs { std.tasks.Tasks, Host } fails { Issue } {
+    if form.first.is_empty() || form.second.is_empty() || form.dest.is_empty() {
+        fail issue(.NeedPair)
+    }
+    let raw = prop(hwnd, "raw") != 0
+    let ext = std.text.ascii_lower_str(form.dest)
+    if raw && !raw_name(ext) {
+        fail issue(.RawExtension)
+    }
+    if !raw && !ext.ends_with(".ares") { fail issue(.AresExtension) }
+    let files = author_files(form.first, form.second)?
+    defer release_author_files(files)
+    let consent = Policy { allow_active: author_consent(hwnd, files.target, form.second)? }
+    let keys = Signer {}
+    if !raw {
+        keys = signing_identity(hwnd)?
+        if keys.ec == 0 { return }
+    }
+    defer close_signer(keys)
+    busy(hwnd, true)
+    defer busy(hwnd, false)
+    let out = create_patch(files, form.first, form.second, form.dest, keys, consent, ui)?
+    let size = readable(hwnd, out.size)
+    status(hwnd, sized(hwnd, if raw { .RawCreated } else { .SignedCreated }, size), 1)
+}
+
+priv fn finish_author(hwnd: u64, id: str) needs { Host } {
+    if !id.is_empty() { author_status(hwnd, 2) }
+    if !id.is_empty() && prop(hwnd, "remember") == 1 {
+        try {
+            remember_author(id)?
+            author_status(hwnd, 1)
+        }
+        catch { Issue { text } => {
+            store(hwnd, "remember", 0)
+            alert(hwnd, tr(hwnd, .IdSaveError), describe(hwnd, text))
+        } }
+    }
+}
+
+priv fn receive(hwnd: u64, mut pages: Pages, id: u64, ui: Progress) needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    let path = get_text(hwnd, 201)
+    if path.is_empty() { fail issue(.NeedPatch) }
+    if pages.inspected != path || prop(hwnd, "format") == 0 {
+        defer layout(hwnd)
+        preview(hwnd, mut pages, path)?
+    }
+    let form = read_form(hwnd)
+    let raw = prop(hwnd, "format") == 2
+    let selected = input(path)?
+    defer close_file(selected.h)
+    if !same_snapshot(selected, pages.preview_file) {
+        fail issue(.InputChanged)
+    }
+    let pins = Policy { patch_sha: pages.verified_patch.clone() }
+    if form.second == pages.verified_path { pins.base_sha = pages.verified_base.clone() }
+    if !raw && std.text.trim(form.id).is_empty() {
+        let _ = Host.focus(item(hwnd, 204))
+        fail issue(.NeedId)
+    }
+    if !raw { authorize(pages.signer_id, form.id)? }
+    if id == 232 {
+        if raw {
+            if form.second.is_empty() { fail issue(.NeedBase) }
+            let original = input(form.second)?
+            defer close_file(original.h)
+            if !confirm(hwnd, .ImportTitle, tr(hwnd, .ImportQuestion), .SelectFile) { return }
+            let reference = choose(hwnd, Picker { title: tr(hwnd, .Reference), filter: all_files(hwnd) })?
+            if reference.is_empty() { return }
+            let target = input(reference)?
+            defer close_file(target.h)
+            let file = unique_path(renamed(path, "ares"))
+            let output = choose(hwnd, Picker { title: tr(hwnd, .SaveSigned), filter: ares_files(hwnd), ext: "ares", initial: file, save: true })?
+            if output.is_empty() { return }
+            if !std.text.ascii_lower_str(output).ends_with(".ares") { fail issue(.AresExtension) }
+            pins.allow_active = author_consent(hwnd, target, reference)?
+            let keys = signing_identity(hwnd)?
+            if keys.ec == 0 { return }
+            defer close_signer(keys)
+            busy(hwnd, true)
+            defer busy(hwnd, false)
+            pins.target_sha = std.text.trim(form.id)
+            let job = PatchJob { original: form.second.clone(), patch: path, destination: output, policy: pins.clone() }
+            let converted = import_delta(AuthorFiles { base: original, target }, selected, job, reference, keys, ui)?
+            status(hwnd, sized(hwnd, .Imported, readable(hwnd, converted.size)), 1)
+            return
+        }
+        let name = unique_path(renamed(path, "xdelta"))
+        let dest = choose(hwnd, Picker { title: tr(hwnd, .SaveRaw), filter: raw_files(hwnd), ext: "xdelta", initial: name, save: true })?
+        if dest.is_empty() { return }
+        let ext = std.text.ascii_lower_str(dest)
+        if !raw_name(ext) { fail issue(.RawExtension) }
+        busy(hwnd, true)
+        defer busy(hwnd, false)
+        let out = export_delta(path, dest, form.id, pins, ui)?
+        finish_author(hwnd, out.id)
+        status(hwnd, sized(hwnd, .Exported, readable(hwnd, out.size)), 1)
+        return
+    }
+    let reference = if raw { std.text.trim(form.id) } else { "" }
+    if !reference.is_empty() { let _ = normalized_hash(reference)? }
+    if id == 231 {
+        busy(hwnd, true)
+        defer busy(hwnd, false)
+        let out = verify_policy(path, form.second, form.id, raw, Policy { target_sha: reference.clone() }, ui)?
+        pages.verified_patch = out.artifact_sha.clone()
+        pages.verified_base = out.base_sha.clone()
+        pages.verified_path = form.second.clone()
+        finish_author(hwnd, out.id)
+        if raw {
+            set_text(hwnd, 256, out.sha)
+            if reference.is_empty() { status(hwnd, tr(hwnd, .CompareHash), 0) }
+            else { status(hwnd, tr(hwnd, .MatchedHash), 1) }
+        }
+        else if form.second.is_empty() { status(hwnd, tr(hwnd, .PatchOnly), 1) }
+        else { status(hwnd, tr(hwnd, .Verified), 1) }
+        return
+    }
+    if form.second.is_empty() || form.dest.is_empty() { fail issue(.NeedOutput) }
+    let held_base = input(form.second)?
+    defer close_file(held_base.h)
+    let name = file_name(form.dest)?
+    let suffix = std.path.extension_in(.Windows, name) ?? ""
+    let risk = active_name(name) || Host.dangerous(wide(".$suffix")) != 0
+    if risk {
+        if raw && reference.is_empty() { fail issue(.ActiveNeedsHash) }
+        if !confirm(hwnd, .RiskTitle, "$name\n\n${tr(hwnd, .RiskQuestion)}", .Save) { return }
+    }
+    if raw {
+        let question: Phrase = if reference.is_empty() { .Unpinned } else { .RawQuestion }
+        if !confirm(hwnd, .Unsigned, tr(hwnd, question), .Apply) { return }
+    }
+    busy(hwnd, true)
+    defer busy(hwnd, false)
+    let consent = Policy { allow_unsigned: raw && reference.is_empty(), target_sha: reference.clone(), allow_active: risk,
+                           patch_sha: pins.patch_sha.clone(), base_sha: pins.base_sha.clone() }
+    let job = PatchJob { original: form.second.clone(), patch: path, destination: form.dest.clone(), policy: move consent }
+    stable(held_base)?
+    stable(selected)?
+    let out = try {
+        if raw { apply_legacy(job, ui)? } else { apply_signed(job, form.id, ui)? }
+    } catch { Issue { text } => {
+        if !(text.id is .ActiveBlocked) || risk { fail Issue { text } }
+        if !confirm(hwnd, .RiskTitle, "$name\n\n${tr(hwnd, .RiskQuestion)}", .Save) { return }
+        stable(held_base)?
+        stable(selected)?
+        job.policy.allow_active = true
+        if raw { apply_legacy(job, ui)? } else { apply_signed(job, form.id, ui)? }
+    } }
+    finish_author(hwnd, out.id)
+    if raw { set_text(hwnd, 256, out.sha) }
+    let result = sized(hwnd, .Saved, readable(hwnd, out.size))
+    if raw && !reference.is_empty() { status(hwnd, "$result   ·   ${tr(hwnd, .MatchedHash)}", 1) }
+    else if raw { status(hwnd, "$result   ·   ${tr(hwnd, .CompareHash)}", 0) }
+    else { status(hwnd, result, 1) }
+}
+
+priv fn action(hwnd: u64, mut pages: Pages, id: u64, event: u64) needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    let page = prop(hwnd, "page")
+    if id == 105 || (id == 1 && Host.focused() == item(hwnd, 105)) {
+        language_menu(hwnd, pages)?
+        return
+    }
+    if id >= 101 && id <= 104 {
+        select_page(hwnd, mut pages, id - 100)?
+        return
+    }
+    if (id == 215 || id == 1) && empty_page(hwnd) {
+        browse(hwnd, mut pages, 211)?
+        return
+    }
+    if id == 202 && event == 0x200 && page <= 2 {
+        suggest(hwnd, mut pages)
+    } else if id == 201 && event == 0x200 && page == 1 {
+        let path = get_text(hwnd, 201)
+        if (pages.inspected != path || prop(hwnd, "format") == 0) && (path.is_empty() || exists(path)) {
+            defer layout(hwnd)
+            preview(hwnd, mut pages, path)?
+        }
+    } else if page <= 2 && id >= 211 && id <= 213 {
+        browse(hwnd, mut pages, id)?
+    } else if id == 214 && page == 1 {
+        toggle_author(hwnd, pages.signer_id)?
+    } else if page == 2 && (id == 221 || id == 222) {
+        create_format(hwnd, mut pages, id == 222)
+    } else if page == 1 && id == 234 && Host.text_len(item(hwnd, 256)) == 64 { copy_value(hwnd, 256) }
+    else if page == 3 && id == 261 { copy_value(hwnd, 260) }
+    else if page == 3 && id == 262 {
+        if confirm_identity(hwnd) {
+            identity_page(hwnd, true)?
+            layout(hwnd)
+            status(hwnd, tr(hwnd, .IdReady), 1)
+        }
+    } else if page == 3 && id == 263 {
+        if confirm(hwnd, .SavedAuthors, tr(hwnd, .ForgetAllQuestion), .ForgetAll) {
+            clear_authors()?
+            pages.apply.id = ""
+            store(hwnd, "remember", 0)
+            pages.inspected = ""
+            identity_page(hwnd, false)?
+            layout(hwnd)
+            status(hwnd, tr(hwnd, .ForgotAll), 1)
+        }
+    } else if (id == 230 || id == 1 || id == 231 || id == 232) && page <= 2 {
+        let ui = Progress { hwnd }
+        if page == 2 { publish_from_form(hwnd, read_form(hwnd), ui)? }
+        else {
+            try { receive(hwnd, mut pages, id, ui)? }
+            catch { Issue { text } => {
+                if text.id is .InputChanged || text.id is .DeltaChanged || text.id is .OpenError {
+                    invalidate_preview(hwnd, mut pages)
+                }
+                fail Issue { text }
+            } }
+        }
+    }
+}

@@ -1,0 +1,356 @@
+namespace ares
+
+priv const PAGE: u64 = 65536
+
+priv struct SourceCache {
+    pages: [u64; 128] = [0; 128]
+    bytes: std.bytes.Bytes
+}
+
+priv fn source_copy(base: File, mut cache: SourceCache, offset: u64, len: u64, mut out: std.bytes.Bytes, to: u64) needs { Host } fails { Issue } {
+    if len >= PAGE {
+        seek(base.h, offset)?
+        read_exact(base.h, mut out.slice_mut(to, to + len))?
+        return
+    }
+    let done: u64 = 0
+    while done < len {
+        let pos = offset + done
+        let page = pos / PAGE
+        let slot = page % (cache.bytes.len() / PAGE)
+        if cache.pages[slot] != page + 1 {
+            let n = std.num.min(PAGE, base.size - page * PAGE)
+            seek(base.h, page * PAGE)?
+            read_exact(base.h, mut cache.bytes.slice_mut(slot * PAGE, slot * PAGE + n))?
+            cache.pages[slot] = page + 1
+        }
+        let count = std.num.min(len - done, PAGE - pos % PAGE)
+        out.copy_from_slice(to + done, cache.bytes, slot * PAGE + pos % PAGE, count)
+        done += count
+    }
+}
+
+priv fn add_bytes(data: [u8], mut used: u64, len: u64, mut out: std.bytes.Bytes, mut pos: u64) fails { Issue } {
+    if len > out.len() - pos || len > data.len() - used { fail invalid_delta() }
+    out.copy_from_slice(pos, data, used, len)
+    pos += len
+    used += len
+}
+
+priv fn instructions(base: File, mut cache: SourceCache, w: Frame, data: [u8], inst: [u8], addr: [u8], mut out: std.bytes.Bytes) needs { Host } fails { Issue } {
+    let codes = Addresses {}
+    let i: u64 = 0
+    let d: u64 = 0
+    let a: u64 = 0
+    let pos: u64 = 0
+    out.resize(w.target, 0)
+    while i < inst.len() {
+        let op = next_byte(inst, mut i)?.to_u64()
+        if op == 0 {
+            let n = number(inst, mut i)?
+            if n == 0 || n > w.target - pos { fail invalid_delta() }
+            let byte = next_byte(data, mut d)?
+            let dst = out.slice_mut(pos, pos + n)
+            for k in 0..n { dst[k] = byte }
+            pos += n
+            continue
+        }
+        let c = code(op)
+        if !c.copy_first && (op < 19 || c.add > 0) {
+            let count = if op == 1 { number(inst, mut i)? } else { c.add }
+            if count == 0 { fail invalid_delta() }
+            add_bytes(data, mut d, count, mut out, mut pos)?
+        }
+        if op >= 19 {
+            let n = if c.copy == 0 { number(inst, mut i)? } else { c.copy }
+            if n == 0 || n > w.target - pos { fail invalid_delta() }
+            let from = address(addr, mut a, c.mode, w.span + pos, mut codes)?
+            if from < w.span {
+                if n > w.span - from { fail invalid_delta() }
+                source_copy(base, mut cache, w.offset + from, n, mut out, pos)?
+            } else {
+                let local = from - w.span
+                let done: u64 = 0
+                while done < n {
+                    let count = std.num.min(n - done, pos + done - local)
+                    out.copy_within(pos + done, local, count)
+                    done += count
+                }
+            }
+            pos += n
+        }
+        if c.copy_first { add_bytes(data, mut d, c.add, mut out, mut pos)? }
+    }
+    if d != data.len() || a != addr.len() || pos != w.target { fail invalid_delta() }
+}
+
+@derive(Copy)
+priv struct Layout {
+    flags: u8, adler: u32, start: u64, split: u64, last: u64
+}
+
+priv fn section_layout(w: Frame, bytes: [u8], head: Header) -> Layout fails { Issue } {
+    let i: u64 = 0
+    if number(bytes, mut i)? != w.target { fail invalid_delta() }
+    let flags = next_byte(bytes, mut i)?
+    if head.compact {
+        if flags > 63 { fail invalid_delta() }
+    } else if flags > 7 || (flags != 0 && head.secondary == 0) { fail invalid_delta() }
+    let ndata = number(bytes, mut i)?
+    let ninst = number(bytes, mut i)?
+    let naddr = number(bytes, mut i)?
+    let adler: u32 = 0
+    if w.adler {
+        if bytes.len() - i < 4 { fail invalid_delta() }
+        adler = std.bytes.load_u32_be(bytes, i)
+        i += 4
+    }
+    let remaining = bytes.len() - i
+    if ndata > remaining || ninst > remaining - ndata || naddr != remaining - ndata - ninst { fail invalid_delta() }
+    let split = i + ndata
+    Layout { start: i, flags, adler, split, last: split + ninst }
+}
+
+priv fn unpack_section(src: [u8], mode: u8, limit: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { Issue } {
+    if mode == 0 {
+        if src.len() > limit { fail invalid_delta() }
+        let out = std.bytes.Bytes.with_capacity(src.len())
+        out.push_bytes(src)
+        return move out
+    }
+    let i: u64 = 0
+    let n = number(src, mut i)?
+    if n > limit || src.len() >= n || n > WINDOW { fail invalid_delta() }
+    if mode >= 2 { return ans_decode(src[i..], n, mode == 2)? }
+    let unpacked = unpack_zstd(src[i..], n)?
+    std.bytes.Bytes.from_vec(move unpacked)
+}
+
+priv struct Plain {
+    data: std.bytes.Bytes
+    inst: std.bytes.Bytes
+    addr: std.bytes.Bytes
+}
+
+priv fn unpack_frame(bytes: [u8], layout: Layout, n: u64) -> Plain needs { std.tasks.Tasks } fails { Issue } {
+    let data = unpack_section(bytes[layout.start..layout.split], layout.flags & 3, n)?
+    let inst = unpack_section(bytes[layout.split..layout.last], (layout.flags >> 2u8) & 3, n + 16)?
+    let addr = unpack_section(bytes[layout.last..], (layout.flags >> 4u8) & 3, n + 16)?
+    Plain { data: move data, inst: move inst, addr: move addr }
+}
+
+priv fn decode_frame(base: File, mut cache: SourceCache, w: Frame, bytes: [u8], head: Header, mut sec: Secondary, mut out: std.bytes.Bytes, ui: Progress) needs { std.tasks.Tasks, Host } fails { Issue } {
+    let layout = section_layout(w, bytes, head)?
+    let flags = layout.flags
+    let raw = bytes[layout.start..layout.split]
+    let commands = bytes[layout.split..layout.last]
+    let addresses = bytes[layout.last..]
+    if flags == 0 {
+        if raw.len() > w.target || commands.len() > VCD_MAX || addresses.len() > VCD_MAX { fail invalid_delta() }
+        instructions(base, mut cache, w, raw, commands, addresses, mut out)?
+    } else if head.compact {
+        let parts = unpack_frame(bytes, layout, w.target)?
+        instructions(base, mut cache, w, parts.data, parts.inst, parts.addr, mut out)?
+    } else {
+        let data = expand(raw, flags & 1 != 0, head.secondary, mut sec.data, w.target, ui)?
+        let inst = expand(commands, flags & 2 != 0, head.secondary, mut sec.inst, 2 * w.target + 16, ui)?
+        let addr = expand(addresses, flags & 4 != 0, head.secondary, mut sec.addr, 3 * w.target + 16, ui)?
+        instructions(base, mut cache, w, data, inst, addr, mut out)?
+    }
+    if w.adler && std.compress.deflate.adler32(out) != layout.adler {
+        fail issue(.BadAdler)
+    }
+}
+
+priv struct Fingerprint { size: u64, sha: std.bytes.Bytes }
+
+priv fn fingerprint(file: File, at: u64, size: u64, ui: Progress, label: Phrase) -> Fingerprint needs { Host } fails { Issue } {
+    let h = hash_begin()?
+    defer hash_drop(h)
+    let block = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    report(ui, label, 0, size)?
+    while pos < size {
+        let n = std.num.min(4 * MIB, size - pos)
+        read_at(file, at + pos, n, mut block)?
+        absorb(h, block)?
+        pos += n
+        report(ui, label, pos, size)?
+    }
+    Fingerprint { size, sha: digest(h)? }
+}
+
+priv fn check_armor(base: File, expected: str, ui: Progress) needs { Host } fails { Issue } {
+    if expected.is_empty() { return }
+    let hash = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < base.size {
+        let n = std.num.min(4 * MIB, base.size - pos)
+        read_at(base, pos, n, mut buf)?
+        hash.update(buf)
+        pos += n
+        report(ui, .CheckingBase, pos, base.size)?
+    }
+    if std.enc.hex_32(hash.finish()) != expected { fail issue(.BadSourceBlake) }
+}
+
+priv fn stage(input: std.sync.Channel<std.bytes.Bytes>, ready: std.sync.Channel<std.bytes.Bytes>, handle: u64, writing: bool) -> Notice needs { Host } {
+    defer std.sync.Channel.close(input)
+    defer std.sync.Channel.close(ready)
+    try {
+        loop {
+            let block = input.recv() catch { std.sync.ChannelClosed {} => break }
+            if writing { write_all(handle, block)? }
+            else { absorb(handle, block)? }
+            if ready.send(move block) is .Err(_) { break }
+        }
+        Notice {}
+    } catch { Issue { text } => text }
+}
+
+priv fn decode(base: File, patch: File, head: Header, end: u64, expected: u64, output: Output, ui: Progress) -> Fingerprint needs { std.tasks.Tasks, Host } fails { Issue } {
+    let dest = output.h
+    check_armor(base, head.base_hash, ui)?
+    let h = hash_begin()?
+    defer hash_drop(h)
+    let slots: u64 = if head.compact { 8 } else { 3 }
+    let ready = std.sync.Channel.new<std.bytes.Bytes>(slots)
+    defer std.sync.Channel.release(move ready)
+    let filled = std.sync.Channel.new<std.bytes.Bytes>(slots)
+    defer std.sync.Channel.release(move filled)
+    if (dest == 0 && !head.compact) || expected < 32 * MIB || std.tasks.Tasks.width() < 4 {
+        reconstruct(base, patch, head, end, expected, dest, ui, h, false, ready, filled)?
+    } else {
+        let hashed = std.sync.Channel.new<std.bytes.Bytes>(slots)
+        defer std.sync.Channel.release(move hashed)
+        for _ in 0..slots { let _ = ready.send(std.bytes.Bytes.new()) }
+        let reason = Notice {}
+        scope {
+            let writer = fork {
+                if dest == 0 { Notice {} }
+                else { stage(hashed, ready, dest, true) }
+            }
+            let verifier = fork {
+                if dest == 0 { stage(filled, ready, h, false) }
+                else { stage(filled, hashed, h, false) }
+            }
+            try {
+                if head.compact { batch_decode(base, patch, head, end, expected, dest == 0, ui, ready, filled)? }
+                else { reconstruct(base, patch, head, end, expected, dest, ui, h, true, ready, filled)? }
+            }
+            catch { Issue { text } => { reason = text } }
+            std.sync.Channel.close(filled)
+            let hash_error = std.tasks.Task.join_ok(move verifier)
+            let write_error = std.tasks.Task.join_ok(move writer)
+            if !(hash_error.id is .Empty) { reason = hash_error }
+            if !(write_error.id is .Empty) { reason = write_error }
+        }
+        if !(reason.id is .Empty) { fail Issue { text: reason } }
+    }
+    report(ui, if dest == 0 { .CheckingOutput } else { .SavingResult }, expected, expected)?
+    Fingerprint { size: expected, sha: digest(h)? }
+}
+
+priv fn reconstruct(base: File, patch: File, head: Header, end: u64, expected: u64, dest: u64, ui: Progress, h: u64, parallel: bool,
+                    ready: std.sync.Channel<std.bytes.Bytes>, filled: std.sync.Channel<std.bytes.Bytes>) needs { std.tasks.Tasks, Host } fails { Issue } {
+    let armor = std.hash.Blake3.new()
+    let cache = SourceCache { bytes: std.bytes.Bytes.zeroed(128 * PAGE) }
+    let bytes = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let meta = std.bytes.Bytes.new()
+    let sec = Secondary {}
+    let written: u64 = 0
+    let cur = head.first
+    let windows: u64 = 0
+    let label: Phrase = if dest == 0 { .CheckingOutput } else { .Applying }
+    if cur >= end { fail invalid_delta() }
+    while cur < end {
+        report(ui, label, written, expected)?
+        if windows >= MAX_WINDOWS { fail issue(.LimitExceeded) }
+        windows += 1
+        let w = frame(patch, cur, end, mut meta, head)?
+        if w.offset > base.size || w.span > base.size - w.offset || w.target > expected - written { fail invalid_delta() }
+        read_at(patch, w.from, w.size, mut bytes)?
+        if parallel { out = ready.recv() catch { _ => fail issue(.WriteStopped) } }
+        decode_frame(base, mut cache, w, bytes, head, mut sec, mut out, ui)?
+        if !head.result_hash.is_empty() { armor.update(out) }
+        if parallel {
+            if filled.send(move out) is .Err(_) { fail issue(.VerifyStopped) }
+            out = std.bytes.Bytes.new()
+        } else {
+            absorb(h, out)?
+            if dest != 0 { write_all(dest, out)? }
+        }
+        written += w.target
+        cur = w.from + w.size
+    }
+    if written != expected { fail invalid_delta() }
+    if !head.result_hash.is_empty() && std.enc.hex_32(armor.finish()) != head.result_hash {
+        fail issue(.BadTargetBlake)
+    }
+}
+
+priv struct Lane {
+    file: File
+    cache: SourceCache
+    w: Frame = Frame { offset: 0, span: 0, from: 0, size: 0, target: 0, adler: false }
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    error: Notice = Notice {}
+}
+
+priv fn run_lane(mut job: Lane, head: Header) needs { std.tasks.Tasks, Host } {
+    try {
+        let sec = Secondary {}
+        let bytes = if head.payload.is_empty() { job.input.view_of() }
+            else { head.payload.view_of()[job.w.from..job.w.from + job.w.size] }
+        decode_frame(job.file, mut job.cache, job.w, bytes, head, mut sec, mut job.output, Progress {})?
+    } catch { Issue { text } => { job.error = text } }
+}
+
+priv fn batch_decode(base: File, patch: File, head: Header, end: u64, expected: u64, verifying: bool, ui: Progress,
+                      ready: std.sync.Channel<std.bytes.Bytes>, filled: std.sync.Channel<std.bytes.Bytes>) needs { std.tasks.Tasks, Host } fails { Issue } {
+    let lanes = Vec.new<Lane>()
+    defer {
+        for i in 1..lanes.len() { close_file(lanes[i].file.h) }
+    }
+    for i in 0..4 {
+        let h = if i == 0 { base.h } else { reader_copy(base.h) }
+        if h == std.u64.MAX { break }
+        let cache = SourceCache { bytes: std.bytes.Bytes.zeroed(PAGE * 32) }
+        lanes.push(Lane { file: File { h, size: base.size }, cache: move cache })
+    }
+    let meta = std.bytes.Bytes.new()
+    let cur = head.first
+    let windows: u64 = 0
+    let total: u64 = 0
+    if cur >= end { fail invalid_delta() }
+    let label: Phrase = if verifying { .CheckingOutput } else { .Applying }
+    while cur < end {
+        report(ui, label, total, expected)?
+        let jobs = lanes.view_of_mut()
+        let n: u64 = 0
+        while n < jobs.len() && cur < end {
+            if windows >= MAX_WINDOWS { fail issue(.LimitExceeded) }
+            windows += 1
+            let w = frame(patch, cur, end, mut meta, head)?
+            if w.target > expected - total || w.offset > base.size || w.span > base.size - w.offset { fail invalid_delta() }
+            if head.payload.is_empty() { read_at(patch, w.from, w.size, mut jobs[n].input)? }
+            jobs[n].w = w
+            jobs[n].output = ready.recv() catch { _ => fail issue(.WriteStopped) }
+            cur = w.from + w.size
+            total += w.target
+            n += 1
+        }
+        std.tasks.par_for_chunks_mut(mut jobs[..n], 1, |_, mut slot| {
+            run_lane(mut slot[0], head)
+        })
+        for i in 0..n {
+            if !(jobs[i].error.id is .Empty) { fail Issue { text: std.mem.replace(mut jobs[i].error, Notice {}) } }
+            let out = std.mem.replace(mut jobs[i].output, std.bytes.Bytes.new())
+            if filled.send(move out) is .Err(_) { fail issue(.VerifyStopped) }
+        }
+    }
+    if total != expected { fail invalid_delta() }
+}

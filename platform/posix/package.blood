@@ -1,0 +1,36 @@
+Package {
+    name: "ares"
+    version: "0.4.1"
+    entry: "ares.main"
+    ffi: Ffi {
+        symbols: [
+            "ares_image_ok",
+            "ares_init",
+            "ares_cancelled",
+            "ares_progress",
+            "ares_input",
+            "ares_reader",
+            "ares_close",
+            "ares_size",
+            "ares_stable",
+            "ares_seek",
+            "ares_read",
+            "ares_write",
+            "ares_sync",
+            "ares_origin",
+            "ares_space",
+            "ares_temporary",
+            "ares_publish",
+            "ares_hash_start",
+            "ares_hash_free",
+            "ares_hash_update",
+            "ares_hash_finish",
+            "ares_identity",
+            "ares_key_free",
+            "ares_public",
+            "ares_sign",
+            "ares_verify_ec",
+            "ares_verify_pq",
+        ]
+    }
+}

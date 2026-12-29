@@ -1,0 +1,123 @@
+namespace ares
+
+priv const FG_ROOT: u64 = 510
+
+priv struct Adaptive {
+    weights: Vec<u64> = []
+    groups: Vec<u64> = []
+    serial: u64 = 0
+    parents: Vec<u64> = []
+    entries: Vec<u64> = []
+    unseen: [u8; 256] = [0; 256]
+    remaining: u64 = 256
+}
+
+priv fn adaptive_new(mut tree: Adaptive, position: u64, src: [u8], mut at: u64) -> u64 fails { Issue } {
+    if tree.remaining == 0 || position != 2 * (tree.remaining - 1) { fail invalid_delta() }
+    let width: u64 = 0
+    while 1u64 << width < tree.remaining { width += 1 }
+    let index = bits(src, mut at, width)?
+    if index >= tree.remaining { fail invalid_delta() }
+    let value = tree.unseen[index]
+    tree.remaining -= 1
+    for j in index..tree.remaining { tree.unseen[j] = tree.unseen[j + 1] }
+    tree.serial += 1
+    tree.groups[position] = if position < FG_ROOT && tree.weights[position + 1] == 1 {
+        tree.groups[position + 1]
+    } else { tree.serial }
+    let leaf = position
+    if tree.remaining > 0 {
+        tree.entries[position] = 256 + position - 2
+        tree.parents[position - 2] = position
+        tree.parents[position - 1] = position
+        leaf -= 1
+        if position == FG_ROOT {
+            tree.serial += 1
+            tree.groups[leaf] = tree.serial
+        } else { tree.groups[leaf] = tree.groups[position] }
+    }
+    tree.entries[leaf] = value.to_u64()
+    leaf
+}
+
+priv fn adaptive_put(mut tree: Adaptive, rank: u64, value: u64) fails { Issue } {
+    if value >= 256 {
+        let left = value - 256
+        if left + 1 >= rank { fail invalid_delta() }
+        tree.parents[left] = rank
+        tree.parents[left + 1] = rank
+    }
+    tree.entries[rank] = value
+}
+
+priv fn adaptive_leader(tree: Adaptive, rank: u64) -> u64 {
+    let group = tree.groups[rank]
+    if tree.weights[rank] == 0 || rank + 1 == FG_ROOT || tree.groups[rank + 1] != group { return rank }
+    let lo = rank + 1
+    let hi = FG_ROOT
+    while lo + 1 < hi {
+        let mid = (lo + hi) >> 1
+        if tree.groups[mid] == group { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn adaptive_update(mut tree: Adaptive, leaf: u64) fails { Issue } {
+    let rank = leaf
+    while rank < FG_ROOT {
+        let peer = adaptive_leader(tree, rank)
+        if peer != rank && peer != tree.parents[rank] {
+            let lower = tree.entries[rank]
+            let higher = tree.entries[peer]
+            adaptive_put(mut tree, rank, higher)?
+            adaptive_put(mut tree, peer, lower)?
+            rank = peer
+        }
+        let weight = tree.weights[rank]
+        if weight != 0 && rank != 0 && rank + 1 != 2 * tree.remaining {
+            let joins = rank + 1 < FG_ROOT && weight + 1 == tree.weights[rank + 1]
+            let pair = rank >= 2 && tree.entries[rank] == 254 + rank && tree.weights[rank - 2] == 0
+            if joins {
+                tree.groups[rank] = tree.groups[rank + 1]
+                if pair { tree.groups[rank - 1] = tree.groups[rank] }
+            } else if !pair {
+                tree.serial += 1
+                tree.groups[rank] = tree.serial
+            }
+        }
+        tree.weights[rank] += 1
+        let next = tree.parents[rank]
+        if next <= rank || next > FG_ROOT { fail invalid_delta() }
+        rank = next
+    }
+    tree.weights[FG_ROOT] += 1
+}
+
+priv fn adaptive_decode(src: [u8], n: u64, mut tree: Adaptive, ui: Progress) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    if n == 0 || n > VCD_MAX || n > src.len() * 8 { fail invalid_delta() }
+    if tree.weights.is_empty() {
+        tree.weights = Vec.filled<u64>(FG_ROOT + 1, 0)
+        tree.entries = Vec.filled<u64>(FG_ROOT + 1, 0)
+        tree.groups = Vec.filled<u64>(FG_ROOT + 1, 0)
+        tree.parents = Vec.filled<u64>(FG_ROOT + 1, 0)
+        for i in 0..256 { tree.unseen[i] = i.to_u8() }
+    }
+    if n > 0xffffffff - tree.weights[FG_ROOT] { fail issue(.LimitExceeded) }
+    let at: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        if i % 65536 == 0 { report(ui, .CheckingPatch, i, n)? }
+        let rank = FG_ROOT
+        while tree.weights[rank] != 0 && tree.entries[rank] >= 256 {
+            let child = tree.entries[rank] - 256 + bits(src, mut at, 1)?
+            if child >= rank { fail invalid_delta() }
+            rank = child
+        }
+        if tree.weights[rank] == 0 { rank = adaptive_new(mut tree, rank, src, mut at)? }
+        out.push_byte(tree.entries[rank].to_u8())
+        adaptive_update(mut tree, rank)?
+    }
+    let pad = src.len() * 8 - at
+    if pad > 7 || bits(src, mut at, pad)? != 0 { fail invalid_delta() }
+    move out
+}

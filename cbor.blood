@@ -1,0 +1,122 @@
+namespace ares
+
+priv fn format_error() -> Issue { issue(.BadAres) }
+
+priv fn cbor_number(mut b: std.bytes.Bytes, kind: u8, n: u64) {
+    if n < 24 { b.push_byte(kind | n.to_u8()) }
+    else if n < 256 {
+        b.push_byte(kind | 24)
+        b.push_byte(n.to_u8())
+    } else if n < 65536 {
+        b.push_byte(kind | 25)
+        b.push_u16_be(n.to_u16())
+    } else if n <= 0xffffffff {
+        b.push_byte(kind | 26)
+        b.push_u32_be(n.to_u32())
+    } else {
+        b.push_byte(kind | 27)
+        b.push_u64_be(n)
+    }
+}
+
+priv fn cbor_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    cbor_number(mut b, 0x40, data.len())
+    b.push_bytes(data)
+}
+
+priv fn cbor_text(mut b: std.bytes.Bytes, s: str) {
+    cbor_number(mut b, 0x60, s.len())
+    b.push_str(s)
+}
+
+priv fn expect(b: [u8], mut i: u64, byte: u8) fails { Issue } {
+    if i >= b.len() || b[i] != byte { fail format_error() }
+    i += 1
+}
+
+priv fn cbor_read(b: [u8], mut i: u64, kind: u8) -> u64 fails { Issue } {
+    if i >= b.len() || (b[i] & 0xe0) != kind { fail format_error() }
+    let tag = b[i] & 31
+    i += 1
+    if tag < 24 { return tag.to_u64() }
+    if tag > 27 { fail format_error() }
+    let n: u64 = 1 << (tag - 24).to_u64()
+    if n > b.len() - i { fail format_error() }
+    let v: u64 = 0
+    for _ in 0..n {
+        v = (v << 8) | b[i].to_u64()
+        i += 1
+    }
+    if v < 24 || (n > 1 && v < (1u64 << (n * 4))) { fail format_error() }
+    v
+}
+
+priv fn read_blob(b: [u8], mut i: u64, max: u64) -> std.bytes.Bytes fails { Issue } {
+    let len = cbor_read(b, mut i, 0x40)?
+    if len > max || len > b.len() - i { fail format_error() }
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(b[i..i + len])
+    i += len
+    move out
+}
+
+priv fn read_string(b: [u8], mut i: u64) -> str fails { Issue } {
+    let len = cbor_read(b, mut i, 0x60)?
+    if len > 1024 || len > b.len() - i { fail format_error() }
+    let s = std.text.from_utf8_slice(b[i..i + len]) ?? ""
+    if s.is_empty() { fail format_error() }
+    i += len
+    s
+}
+
+priv fn protected_header(mut b: std.bytes.Bytes, pq: bool) {
+    b.push_byte(if pq { 0x44 } else { 0x43 })
+    b.push_byte(0xa1)
+    b.push_byte(1)
+    if pq {
+        b.push_byte(0x38)
+        b.push_byte(48)
+    } else { b.push_byte(0x28) }
+}
+
+priv fn signing_input(payload: [u8], pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x84)
+    cbor_text(mut b, "Signature1")
+    protected_header(mut b, pq)
+    b.push_byte(0x40)
+    cbor_bytes(mut b, payload)
+    if pq { return move b }
+    sha256(b)?
+}
+
+priv fn sign_envelope(key: u64, payload: [u8], pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let value = signing_input(payload, pq)?
+    let sig = sign_value(key, value, pq)?
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xd2)
+    b.push_byte(0x84)
+    protected_header(mut b, pq)
+    b.push_byte(0xa0)
+    if pq { b.push_byte(0xf6) } else { cbor_bytes(mut b, payload) }
+    cbor_bytes(mut b, sig)
+    move b
+}
+
+priv struct Envelope { payload: std.bytes.Bytes, signature: std.bytes.Bytes }
+
+priv fn read_envelope(b: [u8], pq: bool) -> Envelope fails { Issue } {
+    let i: u64 = 0
+    expect(b, mut i, 0xd2)?
+    expect(b, mut i, 0x84)?
+    let header = std.bytes.Bytes.new()
+    protected_header(mut header, pq)
+    for x in header.view_of() { expect(b, mut i, x)? }
+    expect(b, mut i, 0xa0)?
+    let payload = std.bytes.Bytes.new()
+    if pq { expect(b, mut i, 0xf6)? } else { payload = read_blob(b, mut i, 16384)? }
+    let n: u64 = if pq { 3309 } else { 64 }
+    let sig = read_blob(b, mut i, n)?
+    if i != b.len() || sig.len() != n { fail format_error() }
+    Envelope { payload: move payload, signature: move sig }
+}

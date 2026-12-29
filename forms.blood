@@ -1,0 +1,281 @@
+namespace ares
+
+priv fn all_files(hwnd: u64) -> str needs { Host } { "${tr(hwnd, .AllFiles)}\0*.*\0" }
+priv fn patch_files(hwnd: u64) -> str needs { Host } {
+    "${tr(hwnd, .PatchFiles)}\0*.ares;*.xdelta;*.vcdiff;*.xdelta3;*.vcd\0${all_files(hwnd)}"
+}
+priv fn ares_files(hwnd: u64) -> str needs { Host } { "${tr(hwnd, .SignedFile)}\0*.ares\0" }
+priv fn raw_files(hwnd: u64) -> str needs { Host } { "${tr(hwnd, .XdeltaFile)}\0*.xdelta\0VCDIFF\0*.vcdiff\0" }
+
+priv struct Form { first: str = "", second: str = "", dest: str = "", id: str = "", suggested_path: str = "" }
+priv struct Pages {
+    apply: Form = Form {}
+    create: Form = Form {}
+    inspected: str = ""
+    preview_file: File = File { h: 0, size: 0 }
+    verified_patch: str = ""
+    verified_base: str = ""
+    verified_path: str = ""
+    signer_id: str = ""
+    base_name: str = ""
+    base_size: u64 = 0
+    target_size: u64 = 0
+    suite: u64 = 0
+    secondary: u8 = 0
+    suggested: str = ""
+    last_dest: str = ""
+}
+
+priv fn read_form(hwnd: u64) -> Form needs { Host } {
+    Form { first: get_text(hwnd, 201), second: get_text(hwnd, 202), dest: get_text(hwnd, 203), id: get_text(hwnd, 204) }
+}
+
+priv fn restore_form(hwnd: u64, form: Form) needs { Host } {
+    set_text(hwnd, 201, form.first)
+    set_text(hwnd, 202, form.second)
+    set_text(hwnd, 203, form.dest)
+    set_text(hwnd, 204, form.id)
+}
+
+priv fn readable(hwnd: u64, n: u64) -> str needs { Host } {
+    if n < 1024 { return "$n B" }
+    let unit = if n >= MIB * 1024 { MIB * 1024 } else if n >= MIB { MIB } else { 1024u64 }
+    let suffix = if unit == 1024 { "KiB" } else if unit == MIB { "MiB" } else { "GiB" }
+    let lang = language(hwnd)
+    let mark = if lang == 2 || lang == 4 || lang == 6 { "," } else { "." }
+    "${n / unit}$mark${(n % unit) * 10 / unit} $suffix"
+}
+
+priv fn sized(hwnd: u64, id: Phrase, size: str) -> str needs { Host } {
+    "${tr(hwnd, id)}   ·   $size"
+}
+
+priv fn signed_labels(hwnd: u64, pages: Pages) needs { Host } {
+    let scheme = if pages.suite == 2 { "ECDSA + ML-DSA-65" }
+        else { "ECDSA P-256" }
+    set_text(hwnd, 250, "${tr(hwnd, .Manifest)}   ·   $scheme")
+    set_text(hwnd, 251, "${pages.base_name}  ·  ${readable(hwnd, pages.base_size)}")
+    set_text(hwnd, 252, readable(hwnd, pages.target_size))
+}
+
+priv fn raw_labels(hwnd: u64, secondary: u8) needs { Host } {
+    let codec = match secondary { 1 => "Huffman", 2 => "LZMA", 16 => "FGK", _ => "VCDIFF" }
+    set_text(hwnd, 250, "xdelta   ·   $codec   ·   ${tr(hwnd, .Unsigned)}")
+}
+
+priv fn form_labels(hwnd: u64, pages: Pages, page: u64) needs { Host } {
+    let applying = page == 1
+    let title = tr(hwnd, if applying { .ApplyPatch } else { .CreatePatch })
+    set_text(hwnd, 248, title)
+    set_text(hwnd, 230, title)
+    set_text(hwnd, 240, tr(hwnd, if applying { .Patch } else { .Base }))
+    set_text(hwnd, 241, tr(hwnd, if applying { .Base } else { .Target }))
+    cue(hwnd, 201, tr(hwnd, if applying { .PatchHint } else { .BaseHint }))
+    cue(hwnd, 202, tr(hwnd, if applying { .BaseHint } else { .TargetHint }))
+    cue(hwnd, 203, tr(hwnd, if applying { .OutputHint } else { .PatchOutputHint }))
+    cue(hwnd, 204, tr(hwnd, .IdHint))
+    if applying && prop(hwnd, "format") == 1 { signed_labels(hwnd, pages) }
+    if applying && prop(hwnd, "format") == 2 { raw_labels(hwnd, pages.secondary) }
+}
+
+priv fn renamed(path: str, ext: str) -> str {
+    std.path.with_extension_in(.Windows, path, ext) ?? "$path.$ext"
+}
+
+priv fn unique_path(path: str) -> str needs { Host } {
+    if !exists(path) { return path.clone() }
+    let ext = std.path.extension_in(.Windows, path) ?? ""
+    let suffix = if ext.is_empty() { "" } else { ".$ext" }
+    let start = std.text.strip_suffix(path, suffix) ?? path.clone()
+    for i in 1..1000 {
+        let candidate = "$start ($i)$suffix"
+        if !exists(candidate) { return candidate }
+    }
+    ""
+}
+
+priv fn suggest(hwnd: u64, mut pages: Pages) needs { Host } {
+    let current = get_text(hwnd, 203)
+    if !current.is_empty() && current != pages.last_dest { return }
+    let second = get_text(hwnd, 202)
+    let path = ""
+    if !second.is_empty() {
+        if prop(hwnd, "page") == 2 {
+            path = renamed(second, if prop(hwnd, "raw") == 1 { "xdelta" } else { "ares" })
+        } else if prop(hwnd, "page") == 1 {
+            if !pages.suggested.is_empty() {
+                let dir = std.path.parent_in(.Windows, second) ?? ""
+                path = std.path.join_in(.Windows, dir, pages.suggested)
+            } else if prop(hwnd, "format") == 2 { path = second.clone() }
+        }
+    }
+    pages.last_dest = unique_path(path)
+    set_text(hwnd, 203, pages.last_dest)
+}
+
+priv fn invalidate_preview(hwnd: u64, mut pages: Pages) needs { Host } {
+    pages.inspected = ""
+    pages.signer_id = ""
+    pages.verified_patch = ""
+    pages.verified_base = ""
+    pages.verified_path = ""
+    pages.suggested = ""
+    store(hwnd, "format", 0)
+    store(hwnd, "remember", 0)
+    author_status(hwnd, 0)
+    set_text(hwnd, 204, "")
+    set_text(hwnd, 256, "")
+    for i in 0..3 { set_text(hwnd, 250 + i.to_i32(), "") }
+    if get_text(hwnd, 203) == pages.last_dest { set_text(hwnd, 203, "") }
+    layout(hwnd)
+}
+
+priv fn preview(hwnd: u64, mut pages: Pages, path: str) needs { Host } fails { Issue } {
+    if !path.is_empty() { store(hwnd, "editing", 1) }
+    author_status(hwnd, 0)
+    let changed = path != pages.inspected
+    if changed {
+        pages.verified_patch = ""
+        pages.verified_base = ""
+        pages.verified_path = ""
+        if get_text(hwnd, 203) == pages.last_dest { set_text(hwnd, 203, "") }
+        set_text(hwnd, 204, "")
+        store(hwnd, "remember", 0)
+    }
+    pages.inspected = ""
+    pages.signer_id = ""
+    pages.suggested = ""
+    store(hwnd, "format", 0)
+    set_text(hwnd, 250, "")
+    set_text(hwnd, 251, "")
+    set_text(hwnd, 252, "")
+    status(hwnd, "", 0)
+    if path.is_empty() { return }
+    let patch = input(path)?
+    defer close_file(patch.h)
+    if is_ares(patch)? || std.text.ascii_lower_str(path).ends_with(".ares") {
+        let info = signed_info(patch)?
+        let m = info.manifest
+        let _ = signed_header(patch, 8 + m.delta.size, m.version)?
+        store(hwnd, "format", 1)
+        pages.signer_id = info.id.clone()
+        pages.suite = if info.pq_verified { 2 } else { 1 }
+        pages.base_name = m.base_name.clone()
+        pages.base_size = m.base.size
+        pages.target_size = m.target.size
+        signed_labels(hwnd, pages)
+        if !active_name(m.target_name) { pages.suggested = m.target_name.clone() }
+        if remembered(info.id)? {
+            set_text(hwnd, 204, info.id)
+            store(hwnd, "remember", 1)
+            author_status(hwnd, 1)
+        }
+    } else {
+        let head = header(patch, 0, patch.size)?
+        store(hwnd, "format", 2)
+        pages.secondary = head.secondary
+        raw_labels(hwnd, pages.secondary)
+    }
+    stable(patch)?
+    pages.preview_file = patch
+    pages.preview_file.h = 0
+    pages.inspected = path.clone()
+    suggest(hwnd, mut pages)
+}
+
+priv fn create_format(hwnd: u64, mut pages: Pages, raw: bool) needs { Host } {
+    store(hwnd, "raw", if raw { 1 } else { 0 })
+    let dest = get_text(hwnd, 203)
+    if !dest.is_empty() {
+        let path = unique_path(renamed(dest, if raw { "xdelta" } else { "ares" }))
+        set_text(hwnd, 203, path)
+        if dest == pages.last_dest { pages.last_dest = path }
+    } else { suggest(hwnd, mut pages) }
+    status(hwnd, "", 0)
+    repaint(hwnd)
+}
+
+priv fn select_page(hwnd: u64, mut pages: Pages, page: u64) needs { Host } fails { Issue } {
+    let prev = prop(hwnd, "page")
+    if prev == page { return }
+    if prev == 1 {
+        pages.apply = read_form(hwnd)
+        pages.apply.suggested_path = pages.last_dest.clone()
+    }
+    if prev == 2 {
+        pages.create = read_form(hwnd)
+        pages.create.suggested_path = pages.last_dest.clone()
+    }
+    store(hwnd, "page", page)
+    store(hwnd, "format", 0)
+    store(hwnd, "state", 0)
+    pages.last_dest = if page == 1 { pages.apply.suggested_path.clone() } else { pages.create.suggested_path.clone() }
+    for i in 0..3 { set_text(hwnd, 250 + i.to_i32(), "") }
+    set_text(hwnd, 254, "")
+    set_text(hwnd, 284, "")
+    set_text(hwnd, 256, "")
+    defer layout(hwnd)
+    if page <= 2 { form_labels(hwnd, pages, page) }
+    if page == 1 {
+        restore_form(hwnd, pages.apply)
+        preview(hwnd, mut pages, get_text(hwnd, 201))?
+    } else if page == 2 {
+        restore_form(hwnd, pages.create)
+        create_format(hwnd, mut pages, prop(hwnd, "raw") == 1)
+    } else if page == 3 {
+        set_text(hwnd, 260, "")
+        set_text(hwnd, 282, "")
+        set_text(hwnd, 289, "")
+        enable(hwnd, 263, false)
+        identity_page(hwnd, false)?
+    }
+}
+
+priv fn browse(hwnd: u64, mut pages: Pages, id: u64) needs { Host } fails { Issue } {
+    let creating = prop(hwnd, "page") == 2
+    let raw = prop(hwnd, "raw") != 0
+    let save = id == 213
+    let title = tr(hwnd, if save { .SaveAs }
+        else if id == 211 && !creating { .OpenPatch }
+        else if id == 212 && creating { .UpdatedPicker } else { .OriginalPicker })
+    let filter = if save && creating { if raw { raw_files(hwnd) } else { ares_files(hwnd) } }
+        else if id == 211 && !creating { patch_files(hwnd) } else { all_files(hwnd) }
+    let ext = if !save || !creating { "" } else if raw { "xdelta" } else { "ares" }
+    let ctl = id.to_i32() - 10
+    let previous = get_text(hwnd, ctl)
+    let path = choose(hwnd, Picker { title, filter, ext, initial: if save { previous } else { "" }, save })?
+    if path.is_empty() { return }
+    set_text(hwnd, ctl, path)
+    if ctl == 201 && !creating {
+        defer layout(hwnd)
+        preview(hwnd, mut pages, path)?
+    } else if ctl == 202 { suggest(hwnd, mut pages) }
+}
+
+priv fn dropped(hwnd: u64, mut pages: Pages, drop: u64) needs { Host } fails { Issue } {
+    defer Host.drop_end(drop)
+    let data = Vec.filled<u16>(32768, 0)
+    let count = Host.drop_name(drop, 0xffffffff, mut data.view_of_mut(), 0)
+    if count == 0 || count > 2 { fail issue(.DropCount) }
+    if prop(hwnd, "page") > 2 { select_page(hwnd, mut pages, 1)? }
+    let creating = prop(hwnd, "page") == 2
+    if !creating { store(hwnd, "editing", 1) }
+    defer layout(hwnd)
+    for i in 0..count.to_u64() {
+        let n = Host.drop_name(drop, i.to_u32(), mut data.view_of_mut(), 32768)
+        if n == 0 || n >= 32767 { fail issue(.InvalidPath) }
+        let path = from_wide(data)
+        let name = std.text.ascii_lower_str(path)
+        let is_patch = name.ends_with(".ares") || name.ends_with(".xdelta") || name.ends_with(".vcdiff") ||
+            name.ends_with(".vcd") || name.ends_with(".xdelta3")
+        if creating {
+            if i == 0 && (count == 2 || get_text(hwnd, 201).is_empty() || !get_text(hwnd, 202).is_empty()) {
+                set_text(hwnd, 201, path)
+            } else { set_text(hwnd, 202, path) }
+        } else if is_patch {
+            set_text(hwnd, 201, path)
+            preview(hwnd, mut pages, path)?
+        } else { set_text(hwnd, 202, path) }
+    }
+    suggest(hwnd, mut pages)
+}

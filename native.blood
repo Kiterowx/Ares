@@ -1,0 +1,164 @@
+namespace ares
+
+@repr(C)
+priv struct WindowClass {
+    size: u32 = 80, style: u32 = 0, proc: u64, extra: u64 = 0
+    instance: u64, icon: u64, cursor: u64, brush: u64 = 0
+    menu: u64 = 0, name: u64, small: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct Rect { x: i32 = 0, y: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C)
+priv struct Paint {
+    dc: u64 = 0, erase: i32 = 0, x: i32 = 0, y: i32 = 0, right: i32 = 0
+    bottom: i32 = 0, restore: i32 = 0, update: i32 = 0, padding: i32 = 0
+    a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct Message {
+    hwnd: u64 = 0, msg: u32 = 0, padding: u32 = 0
+    wp: u64 = 0, lp: u64 = 0, time: u32 = 0
+    x: i32 = 0, y: i32 = 0, extra: u32 = 0
+}
+
+@repr(C)
+priv struct OpenDialog {
+    size: u32 = 152, padding: u32 = 0, owner: u64, instance: u64 = 0
+    filter: u64, custom: u64 = 0, ncustom: u32 = 0, index: u32 = 1
+    file: u64, nfile: u32 = 32768, padding2: u32 = 0, filetitle: u64 = 0
+    ntitle: u32 = 0, padding3: u32 = 0, dir: u64 = 0, title: u64
+    flags: u32, offset: u16 = 0, extension: u16 = 0
+    default_ext: u64 = 0, data: u64 = 0, hook: u64 = 0, template: u64 = 0
+    reserved: u64 = 0, dw_reserved: u32 = 0, flags_ex: u32 = 0
+}
+
+priv fn item(hwnd: u64, id: i32) -> u64 needs { Host } { Host.item(hwnd, id) }
+
+priv fn set_text(hwnd: u64, id: i32, s: str) needs { Host } {
+    let ctl = item(hwnd, id)
+    let data = wide(s)
+    let input = id >= 201 && id <= 204
+    if input { store(hwnd, "setting", 1) }
+    let _ = Host.set(ctl, data)
+    if input { store(hwnd, "setting", 0) }
+    if id >= 201 && id <= 203 {
+        let n = data.len() - 1
+        let _ = Host.send(ctl, 0xb1, n, n)
+        let _ = Host.send(ctl, 0xb7, 0, 0)
+    }
+}
+
+priv fn window_text(hwnd: u64) -> str needs { Host } {
+    let n = Host.text_len(hwnd)
+    if n < 1 || n > 65535 { return "" }
+    let buf = Vec.filled<u16>((n + 1).to_u64(), 0)
+    let _ = Host.text(hwnd, mut buf.view_of_mut(), n + 1)
+    from_wide(buf)
+}
+
+priv fn get_text(hwnd: u64, id: i32) -> str needs { Host } { window_text(item(hwnd, id)) }
+
+priv fn store(hwnd: u64, name: str, value: u64) needs { Host } {
+    if value == 0 { let _ = Host.remove(hwnd, wide(name)) }
+    else { let _ = Host.store(hwnd, wide(name), value) }
+}
+
+priv fn prop(hwnd: u64, name: str) -> u64 needs { Host } { Host.prop(hwnd, wide(name)) }
+
+@c_fn("ares_address")
+pub fn address_of(data: std.ffi.Ptr<u8>) -> u64 { data.raw() }
+
+priv fn dialog(hwnd: u64, title: str, body: str, action: Phrase) -> bool needs { Host } {
+    let question = !(action is .Close)
+    let app = wide("Ares")
+    let heading = wide(title)
+    let info = wide(body)
+    let ok = wide(tr(hwnd, action))
+    let cancel = wide(tr(hwnd, .Cancel))
+    defer keep_wide(app)
+    defer keep_wide(heading)
+    defer keep_wide(info)
+    defer keep_wide(ok)
+    defer keep_wide(cancel)
+
+    let buttons = std.bytes.Bytes.new()
+    buttons.push_u32_le(101)
+    buttons.push_u64_le(wide_pointer(ok))
+    buttons.push_u32_le(2)
+    buttons.push_u64_le(wide_pointer(cancel))
+    let cfg = std.bytes.Bytes.new()
+    cfg.push_u32_le(160)
+    cfg.push_u64_le(hwnd)
+    cfg.push_u64_le(0)
+    cfg.push_u32_le(0x1008)
+    cfg.push_u32_le(0)
+    cfg.push_u64_le(wide_pointer(app))
+    cfg.push_u64_le(0xffff)
+    cfg.push_u64_le(wide_pointer(heading))
+    cfg.push_u64_le(wide_pointer(info))
+    cfg.push_u32_le(if question { 2 } else { 1 })
+    cfg.push_u64_le(Host.address(buttons))
+    cfg.push_u32_le(if question { 2 } else { 101 })
+    cfg.resize(160, 0)
+    let clicked: i32 = 0
+    let code = Host.sheet(cfg, mut clicked, 0, 0)
+    let _ = buttons.len()
+    if code == 0 { return clicked == 101 }
+    let _ = Host.message(hwnd, info, heading, 0x30)
+    false
+}
+
+priv fn alert(hwnd: u64, title: str, body: str) needs { Host } {
+    let _ = dialog(hwnd, title, body, .Close)
+}
+
+priv fn confirm(hwnd: u64, title: Phrase, body: str, action: Phrase) -> bool needs { Host } {
+    dialog(hwnd, tr(hwnd, title), body, action)
+}
+
+priv fn wide_pointer(value: [u16]) -> u64 needs { Host } { Host.start_ptr(value, value) }
+
+priv fn text_message(hwnd: u64, msg: u32, wp: u64, s: str) -> u64 needs { Host } {
+    let data = wide(s)
+    defer keep_wide(data)
+    Host.send(hwnd, msg, wp, wide_pointer(data))
+}
+
+priv struct Picker {
+    title: str, filter: str, ext: str = "", initial: str = "", save: bool = false
+}
+
+priv fn choose(hwnd: u64, settings: Picker) -> str needs { Host } fails { Issue } {
+    let path = wide(settings.initial)
+    let buf = Vec.filled<u16>(32768, 0)
+    if path.len() <= buf.len() {
+        let dst = buf.view_of_mut()
+        for i in 0..path.len() { dst[i] = path[i] }
+    }
+    let filters = wide(settings.filter)
+    let caption = wide(settings.title)
+    let suffix = wide(settings.ext)
+    defer keep_wide(filters)
+    defer keep_wide(caption)
+    defer keep_wide(suffix)
+    let flags: u32 = 0x0288080c
+    if !settings.save { flags = flags | 0x1000 }
+    let o = OpenDialog {
+        owner: hwnd
+        title: wide_pointer(caption)
+        filter: wide_pointer(filters)
+        file: wide_pointer(buf)
+        default_ext: if settings.ext.is_empty() { 0 } else { wide_pointer(suffix) }
+        flags
+    }
+    let ok = if settings.save { Host.save_dialog(mut o) } else { Host.open_dialog(mut o) }
+    if ok == 0 {
+        let code = Host.dialog_error()
+        if code != 0 { fail with_detail(.PickerError, "$code") }
+        return ""
+    }
+    from_wide(buf)
+}

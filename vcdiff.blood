@@ -1,0 +1,177 @@
+namespace ares
+
+priv const VCD_MAX: u64 = 67108864
+
+priv fn invalid_delta() -> Issue { issue(.BadDelta) }
+
+priv fn next_byte(b: [u8], mut i: u64) -> u8 fails { Issue } {
+    if i >= b.len() { fail invalid_delta() }
+    let value = b[i]
+    i += 1
+    value
+}
+
+priv fn number(b: [u8], mut i: u64) -> u64 fails { Issue } {
+    let value: u64 = 0
+    for _ in 0..10 {
+        let x = next_byte(b, mut i)?.to_u64()
+        if value > (std.u64.MAX >> 7) { fail invalid_delta() }
+        value = (value << 7) | (x & 127)
+        if x < 128 { return value }
+    }
+    fail invalid_delta()
+}
+
+priv fn put_number(mut b: std.bytes.Bytes, value: u64) {
+    let shift: u64 = 0
+    while shift < 63 && value >> shift > 127 { shift += 7 }
+    while shift > 0 {
+        b.push_byte((128 | ((value >> shift) & 127)).to_u8())
+        shift -= 7
+    }
+    b.push_byte((value & 127).to_u8())
+}
+
+priv const COMPACT_MAGIC: [u8; 5] = [0x41, 0x52, 0x44, 0x32, 0]
+
+priv struct Header {
+    payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    compact: bool = false
+    first: u64, secondary: u8, base_hash: str = "", result_hash: str = ""
+}
+
+priv fn read_armor(bytes: [u8], mut head: Header) fails { Issue } {
+    let i: u64 = 0
+    while i + 65 <= bytes.len() {
+        if bytes[i] == 35 && (i + 65 == bytes.len() || bytes[i + 65] == 47) {
+            let s = std.text.from_utf8_slice(bytes[i + 1..i + 65]) ?? ""
+            let lo = std.text.ascii_lower_str(s)
+            if lo.len() == 64 && std.enc.is_lower_hex(lo) {
+                if head.result_hash.is_empty() { head.result_hash = lo }
+                else if head.base_hash.is_empty() { head.base_hash = lo }
+                else { fail invalid_delta() }
+                i += 64
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn signed_header(delta: File, end: u64, version: u8) -> Header needs { Host } fails { Issue } {
+    if version == 1 { return header(delta, 8, end)? }
+    if version != 2 || end < 13 || end > delta.size { fail format_error() }
+    let b = std.bytes.Bytes.new()
+    read_at(delta, 8, 5, mut b)?
+    if !same(b, COMPACT_MAGIC) { fail format_error() }
+    Header { first: 13, secondary: 0, compact: true }
+}
+
+priv fn header(delta: File, start: u64, end: u64) -> Header needs { Host } fails { Issue } {
+    if start > end || end > delta.size || end - start < 5 { fail invalid_delta() }
+    let b = std.bytes.Bytes.new()
+    read_at(delta, start, std.num.min(end - start, 16), mut b)?
+    if std.bytes.load_u32_be(b, 0) != 0xd6c3c400 { fail issue(.HeaderError) }
+    let flags = b.byte(4)
+    if flags & 0xfa != 0 { fail issue(.BadTable) }
+    let i: u64 = 5
+    let sec = if flags & 1 != 0 { next_byte(b, mut i)? } else { 0u8 }
+    if flags & 1 != 0 && sec != 1 && sec != 2 && sec != 16 { fail issue(.BadCompression) }
+    let n = if flags & 4 != 0 { number(b, mut i)? } else { 0u64 }
+    if n > MIB || n > end - start - i { fail invalid_delta() }
+    let head = Header { first: start + i + n, secondary: sec }
+    if n > 0 {
+        read_at(delta, start + i, n, mut b)?
+        read_armor(b, mut head)?
+    }
+    move head
+}
+
+@derive(Copy)
+priv struct Frame {
+    offset: u64, span: u64, from: u64, size: u64, target: u64, adler: bool
+}
+
+priv fn frame(delta: File, at: u64, end: u64, mut scratch: std.bytes.Bytes, head: Header) -> Frame needs { Host } fails { Issue } {
+    if at >= end { fail invalid_delta() }
+    let n = std.num.min(end - at, 48)
+    if head.payload.is_empty() { read_at(delta, at, n, mut scratch)? }
+    else {
+        if head.payload.len() != end { fail invalid_delta() }
+        scratch.clear()
+        scratch.push_bytes(head.payload.view_of()[at..at + n])
+    }
+    let i: u64 = 0
+    let flags = next_byte(scratch, mut i)?
+    if flags & 0xfa != 0 { fail issue(.BadWindow) }
+    let span = if flags & 1 != 0 { number(scratch, mut i)? } else { 0u64 }
+    let offset = if flags & 1 != 0 { number(scratch, mut i)? } else { 0u64 }
+    let size = number(scratch, mut i)?
+    let from = at + i
+    let target = number(scratch, mut i)?
+    if size < 5 || size > end - from || size > 80 * MIB || target > VCD_MAX || span > std.u64.MAX - offset { fail invalid_delta() }
+    if head.compact && (flags & 4 == 0 || target > WINDOW || size > WINDOW + 4096) { fail invalid_delta() }
+    Frame { offset, span, from, size, target, adler: flags & 4 != 0 }
+}
+
+priv fn limited_size(delta: File, head: Header, end: u64, limit: u64, ui: Progress) -> u64 needs { Host } fails { Issue } {
+    let b = std.bytes.Bytes.new()
+    let cur = head.first
+    let windows: u64 = 0
+    let total: u64 = 0
+    if cur == end { fail invalid_delta() }
+    while cur < end {
+        if windows >= MAX_WINDOWS { fail issue(.LimitExceeded) }
+        if windows % 256 == 0 { report(ui, .CheckingPatch, cur, end)? }
+        windows += 1
+        let w = frame(delta, cur, end, mut b, head)?
+        if w.target > 0x7fffffffffffffff - total { fail invalid_delta() }
+        total += w.target
+        check_limit(total, limit)?
+        cur = w.from + w.size
+    }
+    total
+}
+
+priv struct Addresses {
+    near: [u64; 4] = [0; 4], same: [u64; 768] = [0; 768], idx: u64 = 0
+}
+
+priv fn remember(mut cache: Addresses, address: u64) {
+    cache.near[cache.idx] = address
+    cache.idx = (cache.idx + 1) & 3
+    cache.same[address % 768] = address
+}
+
+priv fn address(data: [u8], mut pos: u64, mode: u64, here: u64, mut cache: Addresses) -> u64 fails { Issue } {
+    let x = if mode < 6 { number(data, mut pos)? } else { next_byte(data, mut pos)?.to_u64() }
+    if mode < 6 && x > here { fail invalid_delta() }
+    let addr = if mode == 0 { x }
+        else if mode == 1 { here - x }
+        else if mode < 6 {
+            let prev = cache.near[mode - 2]
+            if prev > here - x { fail invalid_delta() }
+            prev + x
+        } else { cache.same[(mode - 6) * 256 + x] }
+    if addr >= here { fail invalid_delta() }
+    remember(mut cache, addr)
+    addr
+}
+
+@derive(Copy)
+priv struct Code {
+    add: u64 = 0, copy: u64 = 0, mode: u64 = 0, copy_first: bool = false
+}
+
+priv fn code(op: u64) -> Code {
+    if op < 19 { return Code { add: op - 1 } }
+    if op < 163 {
+        let slot = (op - 19) % 16
+        return Code { mode: (op - 19) / 16, copy: if slot == 0 { 0 } else { slot + 3 } }
+    }
+    if op < 235 {
+        let slot = op - 163
+        return Code { mode: slot / 12, add: 1 + (slot % 12) / 3, copy: 4 + slot % 3 }
+    }
+    if op < 247 { return Code { mode: 6 + (op - 235) / 4, add: 1 + (op - 235) % 4, copy: 4 } }
+    Code { mode: op - 247, add: 1, copy: 4, copy_first: true }
+}

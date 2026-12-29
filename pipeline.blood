@@ -1,0 +1,54 @@
+namespace ares
+
+@derive(Copy)
+priv struct HashJob { file: File, stop: u64 }
+
+priv fn hash_worker(move job: HashJob) -> std.Result<Fingerprint, Notice> needs { Host } {
+    try {
+        let f = fingerprint(job.file, 0, job.file.size, Progress { stop: job.stop }, .Empty)?
+        .Ok(move f)
+    } catch { Issue { text } => .Err(text) }
+}
+
+priv fn serial_apply(base: File, patch: File, head: Header, m: Manifest, dest: Output, ui: Progress) -> Fingerprint needs { std.tasks.Tasks, Host } fails { Issue } {
+    check_base(base, m.base, ui)?
+    decode(base, patch, head, 8 + m.delta.size, m.target.size, dest, ui)?
+}
+
+priv fn checked_decode(base: File, patch: File, head: Header, m: Manifest, dest: Output, ui: Progress) -> Fingerprint needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    if base.size != m.base.size { fail issue(.WrongBaseSize) }
+    if base.size < 32 * MIB || m.target.size < base.size / 4 { return serial_apply(base, patch, head, m, dest, ui)? }
+    let h = Host.reopen(base.h, 0x80000000, 1, 0x08000000)
+    if h == std.u64.MAX { return serial_apply(base, patch, head, m, dest, ui)? }
+    defer close_file(h)
+    let stop = Host.event(0, 1, 0, 0)
+    if stop == 0 { return serial_apply(base, patch, head, m, dest, ui)? }
+    defer close_file(stop)
+    let job = HashJob { file: File { h, size: base.size }, stop }
+
+    let thread = match std.sys.Thread.spawn(job, std.sys.Thread.Options {}, hash_worker) {
+        .Ok(worker) => worker
+        .Err(_) => return serial_apply(base, patch, head, m, dest, ui)?
+    }
+    let error = Notice {}
+    let actual = Fingerprint { size: 0, sha: std.bytes.Bytes.new() }
+    try {
+        actual = decode(base, patch, head, 8 + m.delta.size, m.target.size, dest, ui)?
+        while !std.sys.Thread.is_finished(thread) {
+            let _ = Host.wait(stop, 16)
+            report(ui, .CheckingBase, 0, base.size)?
+        }
+    } catch { Issue { text } => {
+        error = text
+        let _ = Host.signal(stop)
+    } }
+    let result = std.sys.Thread.join(move thread)
+    if !(error.id is .Empty) { fail Issue { text: error } }
+    match result {
+        .Err(reason) => fail Issue { text: reason }
+        .Ok(source) => {
+            if !same(source.sha, m.base.sha) { fail issue(.WrongBase) }
+        }
+    }
+    move actual
+}

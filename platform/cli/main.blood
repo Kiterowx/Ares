@@ -1,0 +1,293 @@
+namespace ares
+
+priv const RELEASE: str = "0.4.1"
+
+priv fn usage(lang: str) -> str {
+    let message = "Ares $RELEASE\n"
+    message.push("${localized(lang, .GuideCreate)}\n")
+    message.push("  ares -e -s ORIGINAL FINAL PATCH.xdelta\n")
+    message.push("  ares -d -s ORIGINAL PATCH.xdelta OUTPUT (--sha256 HASH | --allow-unsigned)\n")
+    message.push("  ares decode -D -R -J -s ORIGINAL PATCH.xdelta [--sha256 HASH]\n")
+    message.push("  ares inspect PATCH\n")
+    message.push("  ares verify-patch PATCH.ares --id AUTHOR\n")
+    message.push("  ares verify ORIGINAL PATCH [--id AUTHOR | --sha256 HASH] [--base-sha256 HASH]\n")
+    message.push("  ares apply ORIGINAL PATCH OUTPUT (--id AUTHOR | --sha256 HASH | --allow-unsigned)\n")
+    message.push("  ares create ORIGINAL FINAL PATCH.ares|PATCH.xdelta [--base-sha256 HASH] [--sha256 HASH]\n")
+    message.push("  ares import ORIGINAL PATCH.xdelta TRUSTED-FINAL OUTPUT.ares [--id AUTHOR]\n")
+    message.push("  ares export PATCH.ares OUTPUT.xdelta --id AUTHOR\n")
+    message.push("  ares sha256 FILE | ares self-test\n")
+    message.push("  ares keygen | ares id\n")
+    message.push("  --lang es|en|ja|pt-BR|zh-Hans|ru    --max-bytes N (64 GiB)\n")
+    message.push("  --patch-sha256 HASH    --id AUTHOR    --allow-active    --progress\n")
+    message.push(cli_key_options())
+    message.push("${localized(lang, .GuideId)}\n${localized(lang, .CompareHash)}\n")
+    message.push("${localized(lang, .GuideXdelta)}\n${localized(lang, .ActiveBlocked)}\n")
+    move message
+}
+
+priv fn localized(lang: str, id: Phrase) -> str {
+    if lang == "en" { return english(id) }
+    if lang == "ja" { return japanese(id) }
+    if lang == "pt-BR" { return portuguese(id) }
+    if lang == "zh-Hans" { return chinese(id) }
+    if lang == "ru" { return russian(id) }
+    spanish(id)
+}
+
+priv struct Options {
+    policy: Policy = Policy {}
+    id: str = ""
+    classic: bool = false
+    pipe: bool = false
+    events: bool = false
+}
+
+priv fn cli_tag(value: str) -> str {
+    let s = std.text.ascii_lower_str(value)
+    let cut = std.text.find(s, ".") ?? s.len()
+    if cut < s.len() && s[cut..] != ".utf-8" && s[cut..] != ".utf8" { return "" }
+    let tag = s[..cut]
+    if tag == "zh-hans" || tag == "zh_hans" || tag == "zh-hans-cn" { return "zh-Hans" }
+    if tag.len() < 2 { return "" }
+    if tag.len() != 2 {
+        if tag.byte(2) != 45 && tag.byte(2) != 95 { return "" }
+        if tag.len() == 5 {
+            for i in 3..5 { if tag.byte(i) < 97 || tag.byte(i) > 122 { return "" } }
+        } else if tag != "es-419" && tag != "es_419" { return "" }
+    }
+    if tag.starts_with("pt") { return "pt-BR" }
+    if tag.starts_with("zh") { return "zh-Hans" }
+    for key in ["es", "en", "ja", "ru"] { if tag.starts_with(key) { return key.clone() } }
+    ""
+}
+
+priv fn parse_args(a: Vec<str>, start: u64, mut lang: str) -> Options fails { Issue } {
+    if a.len() < start { fail issue(.BadArguments) }
+    let opts = Options {}
+    let i = start
+    let seen_limit = false
+    let seen_lang = false
+    while i < a.len() {
+        let arg = a[i]
+        i += 1
+        if arg == "--classic" && !opts.classic { opts.classic = true }
+        else if arg == "--passphrase-stdin" && !opts.pipe { opts.pipe = true }
+        else if arg == "--progress" && !opts.events { opts.events = true }
+        else if arg == "--allow-unsigned" && !opts.policy.allow_unsigned { opts.policy.allow_unsigned = true }
+        else if arg == "--allow-active" && !opts.policy.allow_active { opts.policy.allow_active = true }
+        else {
+            if i >= a.len() || a[i].is_empty() { fail issue(.BadArguments) }
+            let value = a[i]
+            i += 1
+            if arg == "--id" && opts.id.is_empty() {
+                opts.id = std.text.trim(value)
+                if opts.id.len() != 49 || !opts.id.starts_with("ares1-") { fail issue(.WrongId) }
+            } else if arg == "--base-sha256" && opts.policy.base_sha.is_empty() {
+                opts.policy.base_sha = normalized_hash(value)?
+            } else if arg == "--patch-sha256" && opts.policy.patch_sha.is_empty() {
+                opts.policy.patch_sha = normalized_hash(value)?
+            } else if arg == "--sha256" && opts.policy.target_sha.is_empty() {
+                opts.policy.target_sha = normalized_hash(value)?
+            } else if arg == "--max-bytes" && !seen_limit {
+                for c in std.text.chars(value) { if c < 48 || c > 57 { fail issue(.BadArguments) } }
+                let n = std.num.parse_u64(value) catch { _ => fail issue(.BadArguments) }
+                if n > 0x7fffffffffffffff { fail issue(.BadArguments) }
+                opts.policy.limit = n
+                seen_limit = true
+            } else if arg == "--lang" && !seen_lang {
+                let language = cli_tag(value)
+                if language.is_empty() { fail issue(.BadArguments) }
+                lang = language
+                seen_lang = true
+            } else { fail issue(.BadArguments) }
+        }
+    }
+    let cmd = a[0]
+    let signed_create = cmd == "create" && std.text.ascii_lower_str(a[3]).ends_with(".ares")
+    if (opts.classic || opts.pipe) && !signed_create && cmd != "keygen" && cmd != "id" && cmd != "import" {
+        fail issue(.BadArguments)
+    }
+    if cmd != "apply" && opts.policy.allow_unsigned { fail issue(.BadArguments) }
+    if cmd != "apply" && cmd != "create" && cmd != "import" && opts.policy.allow_active { fail issue(.BadArguments) }
+    let reads_pair = cmd == "apply" || cmd == "verify" || cmd == "create" || cmd == "import"
+    let reads_patch = cmd == "apply" || cmd == "verify" || cmd == "import" || cmd == "inspect" || cmd == "verify-patch" || cmd == "export"
+    if !reads_pair && (!opts.policy.base_sha.is_empty() || !opts.policy.target_sha.is_empty()) { fail issue(.BadArguments) }
+    if !opts.id.is_empty() && !signed_create && (!reads_patch || cmd == "inspect") { fail issue(.BadArguments) }
+    if !opts.policy.patch_sha.is_empty() && !reads_patch { fail issue(.BadArguments) }
+    if seen_limit && !reads_patch && cmd != "create" { fail issue(.BadArguments) }
+    if opts.policy.allow_unsigned && (!opts.id.is_empty() || !opts.policy.target_sha.is_empty()) { fail issue(.BadArguments) }
+    move opts
+}
+
+priv fn inspect_patch(path: str, policy: Policy, ui: Progress) -> str needs { Host } fails { Issue } {
+    let patch = input(path)?
+    defer close_file(patch.h)
+    check_patch_file(patch, policy, ui)?
+    if !is_ares(patch)? {
+        if std.text.ascii_lower_str(path).ends_with(".ares") { fail format_error() }
+        let head = header(patch, 0, patch.size)?
+        let size = limited_size(patch, head, patch.size, policy.limit, ui)?
+        stable(patch)?
+        return "format=vcdiff\nsignature=none\nauthor=unknown\nresult_bytes=$size\nreconstructed=no\n"
+    }
+    let info = signed_info(patch)?
+    let m = info.manifest
+    check_limit(m.target.size, policy.limit)?
+    let head = checked_header(patch, m, false, ui)?
+    if limited_size(patch, head, 8 + m.delta.size, policy.limit, ui)? != m.target.size { fail invalid_delta() }
+    stable(patch)?
+    let suite = if info.pq_verified { "ESP256+ML-DSA-65" } else { "ESP256" }
+    let message = "format=ares-v${m.version}\nsignature=$suite\nauthor=unconfirmed\nid=${info.id}\n"
+    message.push("base_bytes=${m.base.size}\nbase_sha256=${std.enc.hex_str(m.base.sha)}\n")
+    message.push("delta_bytes=${m.delta.size}\ndelta_sha256=${std.enc.hex_str(m.delta.sha)}\n")
+    message.push("result_bytes=${m.target.size}\nresult_sha256=${std.enc.hex_str(m.target.sha)}\nreconstructed=no\n")
+    move message
+}
+
+priv fn outcome(out: Outcome, action: str, raw: bool, pinned: bool) -> str {
+    let auth = if raw { "signature=none\nauthor=unknown\n" } else { "author=matched\nid=${out.id}\n" }
+    let checked = if action == "verified-patch" { "no" } else { "yes" }
+    let trust = if !raw { "signed" } else if pinned { "external" } else { "unconfirmed" }
+    let pins = if out.artifact_sha.is_empty() { "" } else { "patch_sha256=${out.artifact_sha}\nbase_sha256=${out.base_sha}\n" }
+    "status=$action\n${auth}${pins}result_bytes=${out.size}\nresult_sha256=${out.sha}\nresult_reference=$trust\nreconstructed=$checked\n"
+}
+
+priv fn run_cli(a: Vec<str>, mut lang: str) -> str needs { Host, std.tasks.Tasks, std.sys.Threads } fails { Issue } {
+    if a.is_empty() { return usage(lang) }
+    let cmd = a[0]
+    if cmd == "--help" || cmd == "help" || cmd == "-h" || cmd == "--version" || cmd == "-V" || cmd == "self-test" {
+        if a.len() != 1 && (a.len() != 3 || a[1] != "--lang" || cli_tag(a[2]).is_empty()) { fail issue(.BadArguments) }
+        if cmd == "--version" || cmd == "-V" { return "Ares $RELEASE\n" }
+        if cmd != "self-test" { return usage(lang) }
+        return "version=$RELEASE\nimage=ok\nsha256=ok\nadler32=ok\n"
+    }
+    let start: u64 = if cmd == "keygen" || cmd == "id" { 1 }
+        else if cmd == "inspect" || cmd == "verify-patch" || cmd == "sha256" { 2 }
+        else if cmd == "verify" || cmd == "export" { 3 }
+        else if cmd == "create" || cmd == "apply" { 4 }
+        else if cmd == "import" { 5 } else { fail issue(.BadArguments) }
+    let opts = parse_args(a, start, mut lang)?
+    let ui = cli_progress(opts.events)
+    if cmd == "sha256" {
+        let f = input(a[1])?
+        defer close_file(f.h)
+        let val = fingerprint(f, 0, f.size, ui, .CheckingBase)?
+        stable(f)?
+        return "bytes=${f.size}\nsha256=${std.enc.hex_str(val.sha)}\n"
+    }
+    if cmd == "inspect" { return inspect_patch(a[1], opts.policy, ui)? }
+    if cmd == "keygen" || cmd == "id" {
+        let signer = cli_signer(cmd == "keygen", opts.classic, opts.pipe, lang)?
+        defer close_signer(signer)
+        let public = author_id(identity(signer)?)?
+        let profile = if signer.pq != 0 { "hybrid" } else { "classic" }
+        return "id=$public\nprofile=$profile\n"
+    }
+    if cmd == "verify-patch" {
+        let out = verify_policy(a[1], "", opts.id, false, opts.policy, ui)?
+        return outcome(out, "verified-patch", false, false)
+    }
+    if cmd == "apply" || cmd == "verify" {
+        let f = input(a[2])?
+        defer close_file(f.h)
+        let raw = !is_ares(f)?
+        if raw && (!opts.id.is_empty() || std.text.ascii_lower_str(a[2]).ends_with(".ares")) { fail format_error() }
+        if !raw && opts.policy.allow_unsigned { fail issue(.BadArguments) }
+        if cmd == "verify" {
+            let out = verify_policy(a[2], a[1], opts.id, raw, opts.policy, ui)?
+            return outcome(out, "verified", raw, !opts.policy.target_sha.is_empty())
+        }
+        let job = PatchJob { original: a[1].clone(), patch: a[2].clone(), destination: a[3].clone(), policy: opts.policy.clone() }
+        let out = if raw { apply_legacy(job, ui)? } else { apply_signed(job, opts.id, ui)? }
+        return outcome(out, "applied", raw, !opts.policy.target_sha.is_empty())
+    }
+    if cmd == "export" {
+        let out = export_delta(a[1], a[2], opts.id, opts.policy, ui)?
+        return "status=exported\nsignature=none\nsource_id=${out.id}\npatch_bytes=${out.size}\npatch_sha256=${out.sha}\nreconstructed=no\n"
+    }
+    let raw = cmd == "create" && raw_name(a[3])
+    if cmd == "create" && !raw && !std.text.ascii_lower_str(a[3]).ends_with(".ares") { fail issue(.AresExtension) }
+    let target = if cmd == "create" { 2u64 } else { 3u64 }
+    let files = author_files(a[1], a[target])?
+    defer release_author_files(files)
+    let imported = if cmd == "import" { input(a[2])? } else { File { h: 0, size: 0 } }
+    defer { if imported.h != 0 { close_file(imported.h) } }
+    check_author_target(files.target, a[target], opts.policy)?
+    let keys = if raw { Signer {} } else { cli_signer(false, opts.classic, opts.pipe, lang)? }
+    defer close_signer(keys)
+    if !opts.id.is_empty() { authorize(author_id(identity(keys)?)?, opts.id)? }
+    let out = if cmd == "create" { create_patch(files, a[1], a[2], a[3], keys, opts.policy, ui)? } else {
+        let job = PatchJob { original: a[1].clone(), patch: a[2].clone(), destination: a[4].clone(), policy: opts.policy.clone() }
+        import_delta(files, imported, job, a[3], keys, ui)?
+    }
+    let auth = if raw { "signature=none" } else { "id=${out.id}" }
+    "status=created\n$auth\npatch_bytes=${out.size}\npatch_sha256=${out.artifact_sha}\nbase_sha256=${out.base_sha}\nresult_sha256=${out.sha}\nreconstructed=yes\n"
+}
+
+priv fn arguments(move args: Vec<str>) -> Vec<str> fails { Issue } {
+    if !args.is_empty() && args[0] == "--lang" {
+        if args.len() < 2 || cli_tag(args[1]).is_empty() { fail issue(.BadArguments) }
+        let rest = Vec.new<str>()
+        for i in 2..args.len() {
+            if args[i] == "--lang" { fail issue(.BadArguments) }
+            rest.push(args[i].clone())
+        }
+        args = move rest
+    }
+    if args.is_empty() { return move args }
+    let creating = args[0] == "-e" || args[0] == "encode"
+    if !creating && args[0] != "-d" && args[0] != "decode" { return move args }
+    let no_decode = false
+    let no_encode = false
+    let check = false
+    let first: u64 = 1
+    while first < args.len() && args[first] != "-s" {
+        if args[first] == "-D" && !no_decode { no_decode = true }
+        else if args[first] == "-R" && !no_encode { no_encode = true }
+        else if args[first] == "-J" && !creating && !check { check = true }
+        else { fail issue(.BadArguments) }
+        first += 1
+    }
+    if first >= args.len() { fail issue(.BadArguments) }
+    first += 1
+    if args.len() < first + (if check { 2 } else { 3 }) { fail issue(.BadArguments) }
+    if creating && !raw_name(args[first + 2]) { fail issue(.RawExtension) }
+    let out = Vec.new<str>()
+    out.push(if creating { "create" } else if check { "verify" } else { "apply" })
+    for i in first..args.len() { out.push(args[i].clone()) }
+    move out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    provide { Host, std.tasks.PoolTasks } {
+        if !initialize() {
+            std.sys.Stdio.eprintln("Ares: initialization failed")
+            return 2
+        }
+        let lang = cli_language()
+        try {
+            let raw = application_arguments()?
+            for i in 0..raw.len() {
+                if raw[i] == "--lang" && i + 1 < raw.len() {
+                    let tag = cli_tag(raw[i + 1])
+                    if !tag.is_empty() { lang = tag }
+                    break
+                }
+            }
+            check_program()?
+            let argv = arguments(move raw)?
+            let result = run_cli(argv, mut lang)?
+            if !cli_output(result) { return 2 }
+            0
+        } catch { Issue { text } => {
+            if text.id is .DiskRequired && !text.arg.is_empty() {
+                cli_error("${localized(lang, text.id)} ${text.arg}")
+            } else { cli_error(localized(lang, text.id)) }
+            if text.id is .ActiveBlocked { return 3 }
+            if text.id is .ActiveNeedsHash || text.id is .HashRequired { return 4 }
+            if text.id is .BadArguments { return 2 }
+            if text.id is .Cancelled { return 130 }
+            1
+        } }
+    }
+}

@@ -1,0 +1,101 @@
+namespace ares
+
+priv const HKCU: u64 = 0xffffffff80000001
+priv const TRUST_PATH: str = "Software\\Ares"
+priv const TRUST_VALUE: str = "TrustedAuthorsV1"
+
+priv fn trusted_list() -> str needs { Host } fails { Issue } {
+    let data = Vec.filled<u16>(32768, 0)
+    let size: u32 = 65536
+    let code = Host.reg_read(HKCU, wide(TRUST_PATH), wide(TRUST_VALUE), 2, 0, mut data.view_of_mut(), mut size)
+    if code == 2 || code == 3 { return "" }
+    if code != 0 { fail with_detail(.AuthorsRead, "$code") }
+    from_wide(data)
+}
+
+priv fn remembered(id: str) -> bool needs { Host } fails { Issue } {
+    let list = trusted_list()?
+    list.contains("|$id|")
+}
+
+priv fn remember_author(id: str) needs { Host } fails { Issue } {
+    if id.len() != 49 || !id.starts_with("ares1-") || id.contains("|") { fail format_error() }
+    let list = trusted_list()?
+    if list.contains("|$id|") { return }
+    if list.len() > 32000 { fail issue(.AuthorsFull) }
+    let prefix = if list.is_empty() { "|" } else { list }
+    save_authors("$prefix$id|")?
+}
+
+priv fn save_authors(list: str) needs { Host } fails { Issue } {
+    let data = wide(list)
+    let code = Host.reg_write(HKCU, wide(TRUST_PATH), wide(TRUST_VALUE), 1, data, (data.len() * 2).to_u32())
+    if code != 0 { fail with_detail(.AuthorsWrite, "$code") }
+}
+
+priv fn clear_authors() needs { Host } fails { Issue } {
+    let code = Host.reg_forget(HKCU, wide(TRUST_PATH), wide(TRUST_VALUE))
+    if code != 0 && code != 2 && code != 3 { fail with_detail(.AuthorsDelete, "$code") }
+}
+
+priv fn toggle_author(hwnd: u64, id: str) needs { Host } fails { Issue } {
+    let checked = Host.send(item(hwnd, 214), 0xf0, 0, 0)
+    defer {
+        let _ = Host.send(item(hwnd, 214), 0xf1, prop(hwnd, "remember"), 0)
+    }
+    if checked == 0 && !id.is_empty() && remembered(id)? {
+        if !confirm(hwnd, .Forget, "$id\n\n${tr(hwnd, .ForgetQuestion)}", .Forget) { return }
+        let list = trusted_list()?
+        let keep = list.replace("|$id|", "|")
+        if keep == "|" { clear_authors()? } else { save_authors(keep)? }
+        set_text(hwnd, 204, "")
+        author_status(hwnd, 0)
+        status(hwnd, tr(hwnd, .Forgotten), 0)
+        let _ = Host.focus(item(hwnd, 204))
+    }
+    store(hwnd, "remember", checked)
+}
+
+priv fn identity_page(hwnd: u64, create: bool) needs { Host } fails { Issue } {
+    store(hwnd, "identityFault", 1)
+    errdefer {
+        if prop(hwnd, "identityFault") != 0 { set_text(hwnd, 286, tr(hwnd, .StoreError)) }
+    }
+    let keys = signer(create)?
+    defer close_signer(keys)
+    if keys.ec == 0 {
+        set_text(hwnd, 260, "")
+        set_text(hwnd, 281, "")
+    } else {
+        let name = author_id(identity(keys)?)?
+        set_text(hwnd, 260, name)
+        set_text(hwnd, 281, if keys.pq != 0 { "ECDSA P-256 + ML-DSA-65" } else { "ECDSA P-256" })
+    }
+    store(hwnd, "identityFault", 0)
+    set_text(hwnd, 286, tr(hwnd, .IdPurpose))
+    let list = trusted_list()?
+    let count = std.text.count(list, "ares1-")
+    store(hwnd, "saved", count)
+    enable(hwnd, 263, count != 0)
+    author_count(hwnd)
+}
+
+priv fn author_count(hwnd: u64) needs { Host } {
+    let count = prop(hwnd, "saved")
+    let info = if count == 0 { tr(hwnd, .NoAuthors) } else { "${tr(hwnd, .SavedIds)}   ·   $count" }
+    set_text(hwnd, 282, info)
+    set_text(hwnd, 289, if count == 0 { "" } else { tr(hwnd, .ForgetTip) })
+}
+
+priv fn confirm_identity(hwnd: u64) -> bool needs { Host } {
+    confirm(hwnd, .NewId, tr(hwnd, .CreateQuestion), .NewId)
+}
+
+priv fn copy_value(hwnd: u64, id: i32) needs { Host } {
+    let ctl = item(hwnd, id)
+    let _ = Host.focus(ctl)
+    let _ = Host.send(ctl, 0xb1, 0, std.u64.MAX)
+    let _ = Host.send(ctl, 0x301, 0, 0)
+    if id == 260 { status(hwnd, tr(hwnd, .IdCopied), 1) }
+    else { status(hwnd, tr(hwnd, .HashCopied), 0) }
+}

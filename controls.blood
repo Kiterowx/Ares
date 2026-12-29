@@ -1,0 +1,306 @@
+namespace ares
+
+priv fn paint_button(hwnd: u64, id: i32) needs { Host } {
+    let button = item(hwnd, id)
+    if button == 0 { return }
+    let dc = Host.dc(button)
+    if dc == 0 { return }
+    defer { let _ = Host.release(button, dc) }
+    let scale = scale_of(hwnd)
+    let c = Canvas { hwnd, dc, scale }
+    let r = Rect {}
+    let _ = Host.client(button, mut r)
+    let w = (r.right * 100 + scale / 2) / scale
+    let h = (r.bottom * 100 + scale / 2) / scale
+    let down = Host.send(button, 0xf2, 0, 0) & 4 != 0
+    let on = Host.enabled(button) != 0
+    let text = window_text(button)
+    let selected = Host.focused() == button
+    if id >= 101 && id <= 105 {
+        let active = id < 105 && prop(hwnd, "page") == (id - 100).to_u64()
+        let high = prop(hwnd, "contrast") != 0
+        block(c, 0, 0, w + 2, h + 2, 0, if down || (high && active) { ACTIVE } else { BAR })
+        let ink = if active || (high && down) { ON_RED } else { NAV_TEXT }
+        let font = if id == 105 { "bold" } else { "nav" }
+        if high || (id != 105 && scale < 80) { label(c, text, 2, 0, w - 4, h, font, ink, 1) }
+        else {
+            let number = if id == 105 { 127u64 } else { (id + 9).to_u64() + if active { 4 } else { 0 } }
+            let total = if id == 105 { 47 } else { 29 }
+            let inset = std.num.max(2, (w - total - text_width(c, text, font)) / 2)
+            picture(c, number, inset, (h - 20) / 2, 20)
+            label(c, text, inset + 29, 0, w - inset - total - 1, h, font, ink, 0)
+            if id == 105 { picture(c, 128, w - inset - 13, (h - 13) / 2, 13) }
+        }
+        if active { block(c, 8, h - 3, w - 16, 3, 0, GOLD) }
+    } else {
+        let primary = id == 230 || id == 261 || id == 262 || id == 215
+        let segment = (id == 221 && prop(hwnd, "raw") == 0) || (id == 222 && prop(hwnd, "raw") != 0)
+        let high = prop(hwnd, "contrast") != 0
+        block(c, 0, 0, w + 2, h + 2, 0, if id == 215 { CREAM } else { PAPER })
+        let color = if !on { MUTED } else if primary { ON_RED }
+            else if segment && !high { ACCENT } else { INK }
+        if primary && on {
+            block(c, 0, 0, w, h, 8, if down { PRESSED } else { ACCENT })
+        } else {
+            let border = if segment { ACCENT } else { LINE }
+            let edge: i32 = if segment || scale < 100 { 2 } else { 1 }
+            block(c, 0, 0, w, h, 8, border)
+            let bg = if down && !high { LINE } else if !on { PAPER } else if segment { TINT } else { WHITE }
+            block(c, edge, edge, w - edge*2, h - edge*2, 8 - edge, bg)
+        }
+        if high && primary {
+            label(c, text, 4, 0, w - 8, h, "nav", color, 1)
+        } else if id == 215 || id == 261 {
+            let x = std.num.max(9, (w - 31 - text_width(c, text, "nav")) / 2)
+            picture(c, if id == 215 { 118 } else { 125 }, x, (h - 20) / 2, 20)
+            label(c, text, x + 31, 0, w - x - 37, h, "nav", color, 0)
+        } else if id == 230 {
+            label(c, text, 10, 0, w - 46, h, "nav", color, 1)
+            picture(c, 124, w - 40, (h - 20) / 2, 20)
+        } else if id == 221 || id == 222 {
+            let y = (h - 18) / 2
+            block(c, 17, y, 18, 18, 9, if segment { ACCENT } else { MUTED })
+            block(c, 19, y + 2, 14, 14, 7, WHITE)
+            if segment { block(c, 22, y + 5, 8, 8, 4, ACCENT) }
+            label(c, text, 48, 0, w - 56, h, "nav", color, 0)
+        } else {
+            label(c, text, 3, 0, w - 6, h, if primary { "nav" } else { "bold" }, color, 1)
+        }
+    }
+    if selected && on && prop(hwnd, "keyboard") != 0 {
+        let _ = Host.focus_rect(dc, coords(scale, 4, 4, w - 8, h - 8))
+    }
+}
+
+priv fn control(hwnd: u64, id: i32, class_name: str, title: str, style: u32, x: i32, y: i32, w: i32, h: i32) -> u64 needs { Host } fails { Issue } {
+    let r = coords(scale_of(hwnd), x, y, w, h)
+    let ctl = Host.create(0, wide(class_name), wide(title), 0x44000000 | style, r.x, r.y,
+        r.right - r.x, r.bottom - r.y, hwnd, id.to_u64(), Host.module(0), 0)
+    if ctl == 0 { fail io_error(.ControlError) }
+    ctl
+}
+
+priv fn button(hwnd: u64, id: i32, title: str, x: i32, y: i32, w: i32, h: i32) needs { Host } fails { Issue } {
+    let _ = control(hwnd, id, "BUTTON", title, 0x1000b, x, y, w, h)?
+}
+
+priv fn edit(hwnd: u64, id: i32, x: i32, y: i32, w: i32, code: bool) needs { Host } fails { Issue } {
+    let path: u32 = if id == 260 { 0x800 } else { 0 }
+    let ctl = control(hwnd, id, "EDIT", "", 0x10080 | path, x + 46, y + 11, w - 60, 24)?
+    let _ = Host.send(ctl, 0x30, prop(hwnd, if code && id != 204 { "code" } else { "body" }), 0)
+    let _ = Host.send(ctl, 0xc5, if code { 180 } else { 32767 }, 0)
+}
+
+priv fn cue(hwnd: u64, id: i32, text: str) needs { Host } {
+    let _ = text_message(item(hwnd, id), 0x1501, 1, text)
+}
+
+priv fn line(hwnd: u64, id: i32, title: str, font: str, x: i32, y: i32, w: i32, h: i32, align: u32) needs { Host } fails { Issue } {
+    let ctl = control(hwnd, id, "STATIC", title, 0x4280 | align, x, y, w, h)?
+    let _ = Host.send(ctl, 0x30, prop(hwnd, font), 0)
+}
+
+priv fn paragraph(hwnd: u64, id: i32, title: str, x: i32, y: i32, w: i32, h: i32) needs { Host } fails { Issue } {
+    let ctl = control(hwnd, id, "STATIC", title, 0x80, x, y, w, h)?
+    let _ = Host.send(ctl, 0x30, prop(hwnd, "body"), 0)
+}
+
+priv fn controls(hwnd: u64) needs { Host } fails { Issue } {
+    button(hwnd, 101, "", 198, 0, 128, NAV_H)?
+    button(hwnd, 102, "", 330, 0, 108, NAV_H)?
+    button(hwnd, 103, "", 446, 0, 124, NAV_H)?
+    button(hwnd, 104, "", 578, 0, 115, NAV_H)?
+    button(hwnd, 105, "", 718, 0, 149, NAV_H)?
+    line(hwnd, 290, "", "h1", 65, 336, 750, 46, 1)?
+    line(hwnd, 292, ".ares     ·     .xdelta     ·     .vcdiff", "body", 120, 389, 640, 27, 1)?
+    button(hwnd, 215, "", 326, 447, 228, 49)?
+    line(hwnd, 248, "", "h1", 40, 91, 303, 47, 0)?
+    line(hwnd, 250, "", "small", 347, 102, 491, 29, 2)?
+    for i in 0..3 {
+        let k = i.to_i32()
+        let y = row_top(k)
+        if k > 0 { line(hwnd, 250 + k, "", "small", 245, y - 28, 594, 26, 2)? }
+        line(hwnd, 240 + k, "", "bold", FORM_X, y - 28, 202, 26, 0)?
+        edit(hwnd, 201 + k, FORM_X, y, FILE_W, false)?
+        button(hwnd, 211 + k, "", 711, y, 129, 44)?
+    }
+    let result = control(hwnd, 256, "EDIT", "", 0x10880, 71, 482, 762, 25)?
+    let _ = Host.send(result, 0x30, prop(hwnd, "code"), 0)
+    line(hwnd, 255, "", "small", 348, 391, 312, 26, 2)?
+    line(hwnd, 243, "", "bold", 40, 391, 232, 26, 0)?
+    edit(hwnd, 204, FORM_X, 420, FORM_W, true)?
+    let check = control(hwnd, 214, "BUTTON", "", 0x10003, 686, 391, 154, 26)?
+    let _ = Host.send(check, 0x30, prop(hwnd, "small"), 0)
+    line(hwnd, 245, "", "bold", 40, 391, 238, 26, 0)?
+    button(hwnd, 221, "", 40, 420, 394, 46)?
+    button(hwnd, 222, "", 446, 420, 394, 46)?
+    button(hwnd, 232, "", 40, 560, 188, 46)?
+    button(hwnd, 234, "", 239, 560, 188, 46)?
+    button(hwnd, 231, "", 490, 560, 134, 46)?
+    button(hwnd, 230, "", 637, 560, 203, 46)?
+    button(hwnd, 233, "", 637, 560, 203, 46)?
+    paragraph(hwnd, 254, "", 71, 482, 768, 47)?
+    line(hwnd, 280, "", "h1", 40, 98, 755, 43, 0)?
+    line(hwnd, 285, "", "nav", 125, 183, 672, 27, 0)?
+    line(hwnd, 286, "", "body", 125, 217, 682, 29, 0)?
+    line(hwnd, 281, "", "small", 340, 163, 498, 26, 2)?
+    line(hwnd, 244, "", "bold", 40, 163, 276, 26, 0)?
+    edit(hwnd, 260, 40, 192, 800, true)?
+    line(hwnd, 287, "", "body", 40, 251, 798, 32, 0)?
+    button(hwnd, 261, "", 40, 301, 221, 46)?
+    button(hwnd, 262, "", 40, 301, 221, 46)?
+    line(hwnd, 288, "", "lead", 40, 403, 596, 39, 0)?
+    line(hwnd, 282, "", "body", 41, 451, 585, 28, 0)?
+    paragraph(hwnd, 289, "", 41, 488, 596, 60)?
+    paragraph(hwnd, 284, "", 40, 556, 800, 54)?
+    button(hwnd, 263, "", 648, 445, 192, 44)?
+    line(hwnd, 278, "", "h1", 40, 98, 520, 45, 0)?
+    line(hwnd, 279, "Ares 0.4.1", "small", 616, 107, 220, 26, 2)?
+    for i in 0..4 {
+        let k = i.to_i32()
+        let y = 172 + k * 109
+        line(hwnd, 270 + k * 2, "", "nav", 102, y, 735, 28, 0)?
+        paragraph(hwnd, 271 + k * 2, "", 102, y + 33, 735, 70)?
+    }
+}
+
+priv fn localize(hwnd: u64, pages: Pages) needs { Host } {
+    let page = prop(hwnd, "page")
+    if page != 0 { change_fonts(hwnd) }
+    set_text(hwnd, 105, LANGUAGES[language(hwnd) - 1])
+    set_text(hwnd, 101, tr(hwnd, .Apply))
+    set_text(hwnd, 102, tr(hwnd, .Create))
+    set_text(hwnd, 103, tr(hwnd, .Identity))
+    set_text(hwnd, 104, tr(hwnd, .Help))
+    set_text(hwnd, 211, tr(hwnd, .Browse))
+    set_text(hwnd, 212, tr(hwnd, .Browse))
+    set_text(hwnd, 213, tr(hwnd, .ChooseOutput))
+    set_text(hwnd, 214, tr(hwnd, .Remember))
+    set_text(hwnd, 215, tr(hwnd, .OpenPatch))
+    set_text(hwnd, 221, tr(hwnd, .SignedFormat))
+    set_text(hwnd, 222, tr(hwnd, .RawFormat))
+    set_text(hwnd, 231, tr(hwnd, .Verify))
+    set_text(hwnd, 233, tr(hwnd, .Cancel))
+    set_text(hwnd, 234, tr(hwnd, .CopyHash))
+    set_text(hwnd, 242, tr(hwnd, .SaveAs))
+    set_text(hwnd, 243, tr(hwnd, .AuthorId))
+    set_text(hwnd, 244, tr(hwnd, .MyId))
+    set_text(hwnd, 245, tr(hwnd, .Format))
+    set_text(hwnd, 261, tr(hwnd, .CopyId))
+    set_text(hwnd, 262, tr(hwnd, .NewId))
+    set_text(hwnd, 263, tr(hwnd, .ForgetAll))
+    set_text(hwnd, 270, tr(hwnd, .ApplyPatch))
+    set_text(hwnd, 271, tr(hwnd, .GuideApply))
+    set_text(hwnd, 272, tr(hwnd, .AuthorId))
+    set_text(hwnd, 273, tr(hwnd, .GuideId))
+    set_text(hwnd, 274, tr(hwnd, .CreatePatch))
+    set_text(hwnd, 275, tr(hwnd, .GuideCreate))
+    set_text(hwnd, 277, tr(hwnd, .GuideXdelta))
+    set_text(hwnd, 278, tr(hwnd, .Help))
+    set_text(hwnd, 280, tr(hwnd, .MyIdentity))
+    set_text(hwnd, 285, tr(hwnd, .NoId))
+    set_text(hwnd, 286, tr(hwnd, if prop(hwnd, "identityFault") == 0 { .IdPurpose } else { .StoreError }))
+    set_text(hwnd, 287, tr(hwnd, .PublishId))
+    set_text(hwnd, 288, tr(hwnd, .SavedAuthors))
+    set_text(hwnd, 290, tr(hwnd, .DropPatch))
+    set_text(hwnd, 276, "xdelta")
+    if page == 0 { return }
+    if page <= 2 { form_labels(hwnd, pages, page) }
+    if page == 3 { author_count(hwnd) }
+    author_status(hwnd, prop(hwnd, "author"))
+    let hash = Host.text_len(item(hwnd, 256)) == 64
+    status(hwnd, if hash { tr(hwnd, .CompareHash) } else { "" }, 0)
+    layout(hwnd)
+    let _ = Host.focus(item(hwnd, 105))
+}
+
+priv fn visible(hwnd: u64, id: i32, show: bool) needs { Host } {
+    let _ = Host.show(item(hwnd, id), if show { 5 } else { 0 })
+}
+
+priv fn enable(hwnd: u64, id: i32, enabled: bool) needs { Host } {
+    let _ = Host.enable(item(hwnd, id), if enabled { 1 } else { 0 })
+}
+
+priv fn repaint(hwnd: u64) needs { Host } {
+    let _ = Host.redraw(hwnd, 0, 0, 0x181)
+}
+
+priv fn status(hwnd: u64, text: str, kind: u64) needs { Host } {
+    store(hwnd, "state", kind)
+    set_text(hwnd, if prop(hwnd, "page") == 3 { 284 } else { 254 }, text)
+    let _ = Host.invalidate(hwnd, 0, 0)
+    let _ = Host.update(hwnd)
+}
+
+priv fn author_status(hwnd: u64, kind: u64) needs { Host } {
+    store(hwnd, "author", kind)
+    set_text(hwnd, 255, if kind == 1 { tr(hwnd, .Remembered) } else if kind == 2 { tr(hwnd, .Matched) } else { "" })
+}
+
+priv fn layout(hwnd: u64) needs { Host } {
+    let page = prop(hwnd, "page")
+    let busy = prop(hwnd, "busy") != 0
+    let raw = page == 1 && prop(hwnd, "format") == 2
+    let has_id = Host.text_len(item(hwnd, 260)) > 0
+    let initial = empty_page(hwnd)
+    let form = page <= 2 && !initial
+    visible(hwnd, 215, initial)
+    visible(hwnd, 290, initial)
+    visible(hwnd, 292, initial)
+    visible(hwnd, 105, true)
+    enable(hwnd, 105, !busy)
+    for i in 270..280 { visible(hwnd, i.to_i32(), page == 4) }
+    for i in 280..290 {
+        let id = i.to_i32()
+        if id == 283 { continue }
+        let show = if id == 285 || id == 286 { !has_id } else { (id != 281 && id != 287) || has_id }
+        visible(hwnd, id, page == 3 && show)
+    }
+    visible(hwnd, 248, form)
+    visible(hwnd, 250, form)
+    visible(hwnd, 251, form && page == 1)
+    visible(hwnd, 252, form && page == 1)
+    let identified = prop(hwnd, "format") != 0
+    visible(hwnd, 255, form && page == 1 && !raw && identified)
+    let hash = form && raw && !busy && Host.text_len(item(hwnd, 256)) == 64
+    set_text(hwnd, 243, tr(hwnd, if raw { .ExpectedHash } else { .AuthorId }))
+    cue(hwnd, 204, tr(hwnd, if raw { .HashHint } else { .IdHint }))
+    visible(hwnd, 256, false)
+    if raw {
+        set_text(hwnd, 251, tr(hwnd, .NoAuthor))
+        set_text(hwnd, 252, if hash { get_text(hwnd, 256) } else { "" })
+    }
+    visible(hwnd, 234, hash)
+    visible(hwnd, 245, page == 2)
+    for i in 0..4 {
+        let k = i.to_i32()
+        let field = form && (k != 3 || (page == 1 && identified))
+        visible(hwnd, 101 + k, true)
+        enable(hwnd, 101 + k, !busy)
+        visible(hwnd, 240 + k, field)
+        visible(hwnd, 201 + k, field)
+        enable(hwnd, 201 + k, !busy)
+        visible(hwnd, 211 + k, field && (k != 3 || !raw))
+        enable(hwnd, 211 + k, !busy)
+    }
+    for id in [221i32, 222i32] {
+        visible(hwnd, id, page == 2)
+        enable(hwnd, id, !busy)
+    }
+    let _ = Host.send(item(hwnd, 214), 0xf1, prop(hwnd, "remember"), 0)
+    visible(hwnd, 230, form && !busy)
+    visible(hwnd, 231, page == 1 && form && !busy)
+    set_text(hwnd, 232, tr(hwnd, if raw { .Import } else { .Export }))
+    visible(hwnd, 232, page == 1 && form && !busy && prop(hwnd, "format") != 0)
+    visible(hwnd, 233, busy)
+    visible(hwnd, 254, form)
+    visible(hwnd, 244, page == 3 && has_id)
+    visible(hwnd, 260, page == 3 && has_id)
+    visible(hwnd, 261, page == 3 && has_id)
+    visible(hwnd, 262, page == 3 && !has_id)
+    enable(hwnd, 262, prop(hwnd, "identityFault") == 0)
+    visible(hwnd, 263, page == 3 && Host.enabled(item(hwnd, 263)) != 0)
+    if busy { let _ = Host.focus(item(hwnd, 233)) }
+    repaint(hwnd)
+}

@@ -1,0 +1,252 @@
+namespace ares
+
+priv shareable extern service Host {
+    fn image_ok() -> i32 = "ares_image_ok";
+    fn init() -> i32 = "ares_init";
+    fn cancelled() -> i32 = "ares_cancelled";
+    fn progress(stage: u32, pos: u64, total: u64) = "ares_progress";
+    fn input(@ptr path: [u8]) -> u64 = "ares_input";
+    fn reader(h: u64) -> u64 = "ares_reader";
+    fn close(h: u64) = "ares_close";
+    fn size(h: u64) -> u64 = "ares_size";
+    fn stable(h: u64) -> i32 = "ares_stable";
+    fn seek(h: u64, at: u64) -> i32 = "ares_seek";
+    fn read(h: u64, @ptr mut dst: [u8], len: u64) -> i32 = "ares_read";
+    fn write(h: u64, @ptr src: [u8], len: u64) -> i32 = "ares_write";
+    fn sync(h: u64) -> i32 = "ares_sync";
+    fn origin(h: u64) -> i32 = "ares_origin";
+    fn space(@ptr path: [u8], n: u64) -> i32 = "ares_space";
+    fn temporary(@ptr path: [u8], zone: u32, mut status: i32) -> u64 = "ares_temporary";
+    fn publish(h: u64, n: u64) -> i32 = "ares_publish";
+    fn hash_start() -> u64 = "ares_hash_start";
+    fn hash_free(h: u64) = "ares_hash_free";
+    fn hash_update(h: u64, @ptr data: [u8], n: u64) -> i32 = "ares_hash_update";
+    fn hash_finish(h: u64, @ptr mut result: [u8], n: u64) -> i32 = "ares_hash_finish";
+    fn identity(create: i32, classic: i32, pipe: i32, @ptr prompt: [u8], @ptr repeat_prompt: [u8], mut ec: u64, mut pq: u64) -> i32 = "ares_identity";
+    fn key_free(h: u64) = "ares_key_free";
+    fn public_key(h: u64, @ptr mut key: [u8], n: u64) -> i32 = "ares_public";
+    fn sign(h: u64, @ptr msg: [u8], len: u64, @ptr mut sig: [u8], n: u64) -> i32 = "ares_sign";
+    fn verify_ec(@ptr key: [u8], nk: u64, @ptr msg: [u8], nm: u64, @ptr sig: [u8], ns: u64) -> i32 = "ares_verify_ec";
+    fn verify_pq(@ptr key: [u8], nk: u64, @ptr msg: [u8], nm: u64, @ptr sig: [u8], ns: u64) -> i32 = "ares_verify_pq";
+}
+
+priv fn initialize() -> bool needs { Host } { Host.init() == 1 }
+
+@derive(Copy)
+priv struct Progress { events: bool = false }
+
+priv fn report(ui: Progress, label: Phrase, pos: u64, total: u64) needs { Host } fails { Issue } {
+    if Host.cancelled() != 0 { fail issue(.Cancelled) }
+    if ui.events {
+        Host.progress(stage_number(label), pos, total)
+    }
+}
+
+priv fn cli_progress(events: bool) -> Progress { Progress { events } }
+
+priv fn leaf(path: str) -> str { std.path.file_name_in(.Posix, path) ?? "" }
+
+priv fn path_bytes(path: str) -> std.bytes.Bytes fails { Issue } {
+    if path.is_empty() || path.len() > 32767 || path.contains("\0") || path.ends_with("/") { fail issue(.BadPath) }
+    let b = std.bytes.Bytes.new()
+    b.push_str(path)
+    b.push_byte(0)
+    move b
+}
+
+priv fn absolute(path: str) -> str needs { Host } fails { Issue } {
+    let _ = path_bytes(path)?
+    let _ = file_name(path)?
+    path.clone()
+}
+
+priv fn input(path: str) -> File needs { Host } fails { Issue } {
+    let h = Host.input(path_bytes(path)?)
+    if h == 0 { fail issue(.OpenError) }
+    errdefer Host.close(h)
+    File { h, size: file_size(h)? }
+}
+
+priv fn close_file(h: u64) needs { Host } { Host.close(h) }
+
+priv fn reader_copy(h: u64) -> u64 needs { Host } {
+    let other = Host.reader(h)
+    if other == 0 { std.u64.MAX } else { other }
+}
+
+priv fn file_size(h: u64) -> u64 needs { Host } fails { Issue } {
+    let n = Host.size(h)
+    if n > 0x7fffffffffffffff { fail issue(.SizeError) }
+    n
+}
+
+priv fn stable(f: File) needs { Host } fails { Issue } {
+    if Host.stable(f.h) != 1 { fail issue(.InputChanged) }
+}
+
+priv fn seek(h: u64, at: u64) needs { Host } fails { Issue } {
+    if Host.seek(h, at) != 1 { fail issue(.SeekError) }
+}
+
+priv fn read_exact(h: u64, mut dst: [u8]) needs { Host } fails { Issue } {
+    let n = dst.len()
+    if n > 0 && Host.read(h, mut dst, n) != 1 {
+        if Host.cancelled() != 0 { fail issue(.Cancelled) }
+        fail issue(.ReadError)
+    }
+}
+
+priv fn write_all(h: u64, data: [u8]) needs { Host } fails { Issue } {
+    if data.is_empty() { return }
+    let status = Host.write(h, data, data.len())
+    if status != 1 {
+        if Host.cancelled() != 0 { fail issue(.Cancelled) }
+        if status < 0 { fail issue(.DiskFull) }
+        fail issue(.WriteError)
+    }
+}
+
+priv fn download_zone(file: File, _path: str) -> u32 needs { Host } fails { Issue } {
+    let zone = Host.origin(file.h)
+    if zone < 0 { fail issue(.ZoneRead) }
+    zone.to_u32()
+}
+
+priv fn check_space(dest: str, n: u64) needs { Host } fails { Issue } {
+    let status = Host.space(path_bytes(dest)?, n)
+    if status < 0 { fail issue(.ChooseFolder) }
+    if status == 0 { fail with_detail(.DiskRequired, "$n B") }
+}
+
+priv fn temporary(dest: str, zone: u32, _through: bool) -> u64 needs { Host } fails { Issue } {
+    let _ = file_name(dest)?
+    let status: i32 = 0
+    let h = Host.temporary(path_bytes(dest)?, zone, mut status)
+    if h == 0 {
+        if status == 1 { fail issue(.Exists) }
+        if status == 2 { fail issue(.ZoneUnavailable) }
+        if status == 3 { fail issue(.DiskFull) }
+        if status == 4 { fail issue(.PrivateTemp) }
+        fail issue(.TempFile)
+    }
+    h
+}
+
+priv fn sync_file(h: u64) needs { Host } fails { Issue } {
+    let status = Host.sync(h)
+    if status < 0 { fail issue(.DiskFull) }
+    if status != 1 { fail issue(.FlushError) }
+}
+
+priv fn discard(h: u64) needs { Host } { Host.close(h) }
+
+priv fn publish(h: u64, _dest: str, size: u64) needs { Host } fails { Issue } {
+    if Host.cancelled() != 0 { fail issue(.Cancelled) }
+    let status = Host.publish(h, size)
+    if status < 0 { fail issue(.DiskFull) }
+    if status != 1 { fail issue(.PublishError) }
+}
+
+priv fn hash_begin() -> u64 needs { Host } fails { Issue } {
+    let h = Host.hash_start()
+    if h == 0 { fail issue(.HashStart) }
+    h
+}
+
+priv fn hash_drop(h: u64) needs { Host } { Host.hash_free(h) }
+
+priv fn absorb(h: u64, data: [u8]) needs { Host } fails { Issue } {
+    if data.len() > 0 && Host.hash_update(h, data, data.len()) != 1 { fail issue(.HashError) }
+}
+
+priv fn digest(h: u64) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let result = std.bytes.Bytes.zeroed(32)
+    if Host.hash_finish(h, mut result.slice_mut(0, 32), 32) != 1 { fail issue(.HashError) }
+    move result
+}
+
+@derive(Copy)
+priv struct Signer { ec: u64 = 0, pq: u64 = 0 }
+
+priv fn cli_signer(create: bool, classic: bool, pipe: bool, lang: str) -> Signer needs { Host } fails { Issue } {
+    let ec: u64 = 0
+    let pq: u64 = 0
+    let prompt = std.bytes.Bytes.new()
+    if create { prompt.push_str("${localized(lang, .PasswordHint)}\n") }
+    prompt.push_str("${localized(lang, .Secret)}: ")
+    prompt.push_byte(0)
+    let again = std.bytes.Bytes.new()
+    again.push_str("${localized(lang, .Again)}: ")
+    again.push_byte(0)
+    let status = Host.identity(if create { 1 } else { 0 }, if classic { 1 } else { 0 },
+                               if pipe { 1 } else { 0 }, prompt, again, mut ec, mut pq)
+    if status == -2 { fail issue(.NeedKey) }
+    if status < 0 { fail issue(.Exists) }
+    if status == 0 { fail issue(.PrivateKeyError) }
+    Signer { ec, pq }
+}
+
+priv fn close_signer(keys: Signer) needs { Host } {
+    Host.key_free(keys.ec)
+    Host.key_free(keys.pq)
+}
+
+priv fn get_public(key: u64, pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let n: u64 = if pq { 1952 } else { 64 }
+    let b = std.bytes.Bytes.zeroed(n)
+    if Host.public_key(key, mut b.slice_mut(0, n), n) != 1 { fail issue(.PublicKey) }
+    move b
+}
+
+priv fn sign_value(key: u64, data: [u8], pq: bool) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let n: u64 = if pq { 3309 } else { 64 }
+    let b = std.bytes.Bytes.zeroed(n)
+    if Host.sign(key, data, data.len(), mut b.slice_mut(0, n), n) != 1 { fail issue(.SignError) }
+    move b
+}
+
+priv fn verify_value(public: [u8], data: [u8], sig: [u8], pq: bool) needs { Host } fails { Issue } {
+    let ok = if pq { Host.verify_pq(public, public.len(), data, data.len(), sig, sig.len()) }
+        else { Host.verify_ec(public, public.len(), data, data.len(), sig, sig.len()) }
+    if ok < 0 { fail issue(.HybridRequired) }
+    if ok != 1 { fail issue(.InvalidSignature) }
+}
+
+priv fn checked_decode(base: File, patch: File, head: Header, m: Manifest, dest: Output, ui: Progress) -> Fingerprint needs { std.tasks.Tasks, Host, std.sys.Threads } fails { Issue } {
+    check_base(base, m.base, ui)?
+    stable(base)?
+    decode(base, patch, head, 8 + m.delta.size, m.target.size, dest, ui)?
+}
+
+priv fn cli_language() -> str needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() { continue }
+        let end = std.text.find(value, "@") ?? value.len()
+        let no_modifier = value[..end]
+        let cut = std.text.find(no_modifier, ".") ?? no_modifier.len()
+        let tag = cli_tag(no_modifier[..cut])
+        if !tag.is_empty() { return tag }
+        return "en"
+    }
+    "es"
+}
+
+priv fn cli_error(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn cli_key_options() -> str { "  --classic    --passphrase-stdin\n" }
+
+priv fn cli_output(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => return false }
+    true
+}
+
+priv fn application_arguments() -> Vec<str> needs { std.sys.Env } fails { Issue } {
+    let args = Vec.new<str>()
+    let raw = std.os.args_bytes()
+    for value in raw {
+        let text = std.text.from_utf8_slice(value) ?? fail issue(.BadPath)
+        args.push(text)
+    }
+    move args
+}

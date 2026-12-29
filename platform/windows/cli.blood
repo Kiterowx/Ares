@@ -1,0 +1,29 @@
+namespace ares
+
+priv fn initialize() -> bool needs { Host } { Host.dll_search(0x800) != 0 && Host.console_init() != 0 }
+
+priv fn cli_progress(events: bool) -> Progress { Progress { terminal: true, events } }
+
+priv fn cli_language() -> str needs { Host } { LANGUAGE_TAGS[language(0) - 1].clone() }
+
+priv fn cli_error(text: str) needs { Host, std.sys.Stdio } {
+    let line = wide("$text\r\n")
+    if Host.console_text(1, line, (line.len() - 1).to_u32()) == 0 { std.sys.Stdio.eprintln(text) }
+}
+
+priv fn cli_key_options() -> str { "" }
+
+priv fn cli_output(text: str) -> bool needs { Host, std.sys.Stdio } {
+    let line = wide(text)
+    let status = Host.console_text(0, line, (line.len() - 1).to_u32())
+    if status != 0 { return status == 1 }
+    std.sys.Stdio.write_out(text) catch { _ => return false }
+    true
+}
+
+priv fn cli_signer(create: bool, classic: bool, pipe: bool, _lang: str) -> Signer needs { Host } fails { Issue } {
+    if classic || pipe { fail issue(.BadArguments) }
+    let keys = signer(create)?
+    if keys.ec == 0 { fail issue(.NeedKey) }
+    keys
+}

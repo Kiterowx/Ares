@@ -1,0 +1,292 @@
+namespace ares
+
+priv const ANS_BITS: u64 = 11
+priv const ANS_SCALE: u64 = 1 << ANS_BITS
+priv const ANS_BLOCK: u64 = 65536
+priv const LANE: u64 = ANS_BLOCK / 4
+priv const ANS_TABLE: u64 = 256 * 256
+
+priv fn roots(counts: [u32], mut result: [f32]) {
+    let total: u32 = 0
+    for x in counts { total += x }
+    if total == 0 { return }
+    let scale = 1.0f32 / total.to_f32()
+    for i in 0..256 { result[i] = (counts[i].to_f32() * scale).sqrt() }
+}
+
+priv fn classify(src: [u8], gap: u64) -> Vec<u8> {
+    let hist = Vec.filled<u32>(ANS_TABLE, 0)
+    let rows = hist.view_of_mut()
+    for i in gap..src.len() {
+        rows[(src[i-gap].to_u64() << 8) | src[i].to_u64()] += 1
+    }
+    let classes = Vec.filled<u8>(256, 0)
+    let id = classes.view_of_mut()
+    let prob = Vec.filled<f32>(ANS_TABLE, 0.0f32)
+    let p = prob.view_of_mut()
+    let seen: u64 = 0
+    for b in 0..256 {
+        let row = rows[b*256..(b+1)*256]
+        let n: u64 = 0
+        for x in row { n += x.to_u64() }
+        id[b] = std.num.min(15, (2*seen+n)*8 / (src.len()-gap)).to_u8()
+        seen += n
+        roots(row, mut p[b*256..(b+1)*256])
+    }
+    for _ in 0..5 {
+        let weights: [u32; 4096] = [0; 4096]
+        let centers: [f32; 4096] = [0.0f32; 4096]
+        for b in 0..256 {
+            let start = id[b].to_u64() * 256
+            for j in 0..256 { weights[start+j] += rows[b*256+j] }
+        }
+        for k in 0..16 {
+            roots(weights[k*256..(k+1)*256], mut centers[k*256..(k+1)*256])
+        }
+        let changed = false
+        for b in 0..256 {
+            let best: u64 = 0
+            let score = 0.0f32
+            for k in 0..16 {
+                let sum = 0.0f32
+                for j in 0..256 { sum += p[b*256+j] * centers[k*256+j] }
+                if sum > score {
+                    score = sum
+                    best = k
+                }
+            }
+            if id[b] != best.to_u8() {
+                changed = true
+                id[b] = best.to_u8()
+            }
+        }
+        if !changed { break }
+    }
+    move classes
+}
+
+priv fn ans_counts(src: [u8], classes: [u8]) -> Vec<u32> {
+    let v = Vec.filled<u32>(ANS_TABLE, 0)
+    let counts = v.view_of_mut()
+    let prev: u64 = 0
+    let context: u64 = 0
+    for i in 0..src.len() {
+        let b = src[i].to_u64()
+        if i % LANE == 0 {
+            prev = 0
+            context = 0
+        }
+        counts[(context << 8) | b] += 1
+        let group = classes[b].to_u64()
+        context = (prev & 240) | (group & 15)
+        prev = group
+    }
+    move v
+}
+
+priv fn ans_normalize(mut table: [u32], mut low: [u8], mut high: [u8]) {
+    let total: u64 = 0
+    for n in table { total += n.to_u64() }
+    if total == 0 {
+        table[0] = 1
+        total = 1
+    }
+    let used: u64 = 0
+    let free = ANS_SCALE
+    let mass = total
+    let rare: u64 = 0
+    for j in 0..256 {
+        let n = table[j].to_u64()
+        if n != 0 && n * 2 * ANS_SCALE < total * 3 {
+            rare += n
+            free -= 1
+        }
+    }
+    mass -= rare
+    let cumulative: u64 = 0
+    for j in 0..256 {
+        let n = table[j].to_u64()
+        if n == 0 { continue }
+        if n * 2 * ANS_SCALE < total * 3 {
+            table[j] = 1
+        } else {
+            cumulative += n
+            let limit = (cumulative * free + mass / 2) / mass
+            table[j] = (limit - used).to_u32()
+            used = limit
+        }
+    }
+    let start: u32 = 0
+    for j in 0..256 {
+        let freq = table[j]
+        low[j] = (freq & 255).to_u8()
+        high[j] = (freq >> 8u32).to_u8()
+        table[j] = (freq << 16) | start
+        start += freq
+    }
+}
+
+priv fn ans_encode_block(src: [u8], table: [u32], classes: [u8]) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.with_capacity(src.len()+16)
+    let states: [u64; 4] = [65536; 4]
+    let pos = std.num.min(src.len(), LANE)
+    while pos > 0 {
+        pos -= 1
+        for j in 0..4 {
+            let lane = 3 - j
+            let at = pos + LANE * lane
+            if at >= src.len() { continue }
+            let p = if pos >= 1 { classes[src[at-1].to_u64()].to_u64() & 15 } else { 0u64 }
+            let q = if pos >= 2 { classes[src[at-2].to_u64()].to_u64() >> 4 } else { 0u64 }
+            let entry = table[(q << 12) + (p << 8) + src[at].to_u64()].to_u64()
+            let freq = entry >> 16
+            let state = states[lane]
+            if state >= freq << (32 - ANS_BITS) {
+                result.push_u16_le((state & 65535).to_u16())
+                state >>= 16
+            }
+            states[lane] = ((state / freq) << ANS_BITS) + (state % freq) + (entry & 65535)
+        }
+    }
+    for state in states { result.push_u32_le(state.to_u32()) }
+    move result
+}
+
+priv fn ans_encode(src: [u8], large: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let pieces = (src.len()+ANS_BLOCK-1) / ANS_BLOCK
+    let classes: [u8; 256] = [0; 256]
+    let groups: u64 = if large { 256 } else { 16 }
+    if large {
+        let (near, far) = all { classify(src, 1), classify(src, 2) }
+        for i in 0..256 { classes[i] = (far[i] << 4u8) | near[i] }
+    } else {
+        let near = classify(src, 1)
+        for i in 0..256 { classes[i] = near[i] }
+    }
+    let table = ans_counts(src, classes)
+    let low = std.bytes.Bytes.zeroed(groups * 256)
+    let high = std.bytes.Bytes.zeroed(groups * 256)
+    for i in 0..groups {
+        let a = i * 256
+        ans_normalize(mut table.items.slice_mut(a, a+256), mut low.slice_mut(a,a+256), mut high.slice_mut(a,a+256))
+    }
+    let wire = move low
+    wire.push_bytes(high)
+    let packed = std.compress.zstd.compress(wire)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_u32_le(packed.len().to_u32())
+    out.push_bytes(classes)
+    out.push_bytes(packed)
+    let parts = std.tasks.for_n_bounded(pieces, 16, |i| {
+        let lo = i * ANS_BLOCK
+        ans_encode_block(src[lo..std.num.min(src.len(),lo+ANS_BLOCK)], table, classes)
+    })
+    for part in parts {
+        out.push_u32_le(part.len().to_u32())
+        out.push_bytes(part)
+    }
+    move out
+}
+
+priv fn unpack_zstd(packed: [u8], n: u64) -> Vec<u8> fails { Issue } {
+    let (head, used) = std.compress.zstd.scan_frame(packed) catch { _ => fail invalid_delta() }
+    if head.window > std.num.max(ANS_TABLE * 2, n) || used != packed.len() || head.dict_id != 0 { fail invalid_delta() }
+    let output = std.compress.zstd.decompress(packed, n) catch { _ => fail invalid_delta() }
+    if output.len() != n { fail invalid_delta() }
+    move output
+}
+
+priv fn ans_lookup(packed: [u8], groups: u64) -> Vec<u32> fails { Issue } {
+    let cells = groups * 256
+    let wire = unpack_zstd(packed, cells * 2)?
+    let table = Vec.filled<u32>(groups * ANS_SCALE,0)
+    let index = table.view_of_mut()
+    for k in 0..groups {
+        let start: u64 = 0
+        for j in 0..256 {
+            let at = k*256+j
+            let freq = wire[at].to_u64() | (wire[at+cells].to_u64() << 8)
+            if freq == 0 { continue }
+            if freq > ANS_SCALE - start { fail invalid_delta() }
+            let value = ((freq-1) << (8 + ANS_BITS)) | j
+            let off = (k << ANS_BITS) + start
+            for r in 0..freq {
+                index[off+r] = (value | (r << 8)).to_u32()
+            }
+            start += freq
+        }
+        if start != ANS_SCALE { fail invalid_delta() }
+    }
+    move table
+}
+
+priv fn ans_decode_block(src: [u8], mut dst: [u8], lookup: [u32], classes: [u8]) -> bool {
+    let len = dst.len()
+    let at = src.len() - 16
+    let state: [u64; 4] = [0; 4]
+    let context: [u64; 4] = [0; 4]
+    let prev: [u64; 4] = [0; 4]
+    for k in 0..4 {
+        state[k] = std.bytes.load_u32_le(src, at + 4*k).to_u64()
+        if state[k] < 65536 { return false }
+    }
+    for i in 0..std.num.min(LANE, len) {
+        for k in 0..4 {
+            let j = i + k * LANE
+            if j >= len { break }
+            let x = state[k]
+            let info = lookup[context[k] | (x & (ANS_SCALE - 1))].to_u64()
+            let symbol = info & 255
+            let partial = (info >> 8) & (ANS_SCALE - 1)
+            let freq = (info >> (8 + ANS_BITS)) + 1
+            dst[j] = symbol.to_u8()
+            let group = classes[symbol].to_u64()
+            context[k] = ((prev[k] & 240) | (group & 15)) << ANS_BITS
+            prev[k] = group
+            let y = (x >> ANS_BITS) * freq + partial
+            if y < 65536 {
+                if at < 2 { return false }
+                at -= 2
+                y = (y << 16) | std.bytes.load_u16_le(src,at).to_u64()
+            }
+            state[k] = y
+        }
+    }
+    if at != 0 { return false }
+    for x in state { if x != 65536 { return false } }
+    true
+}
+
+priv fn ans_decode(src: [u8], n: u64, large: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { Issue } {
+    let groups: u64 = if large { 256 } else { 16 }
+    let minimum: u64 = if large { 262144 } else { 32768 }
+    if src.len() < 260 || n < minimum || n > WINDOW { fail invalid_delta() }
+    if !large {
+        for x in src[4..260] { if x >= 16 { fail invalid_delta() } }
+    }
+    let meta = std.bytes.load_u32_le(src,0).to_u64()
+    if meta == 0 || meta > src.len()-260 || meta > 512 * groups + 128 { fail invalid_delta() }
+    let parts = (n + ANS_BLOCK - 1) / ANS_BLOCK
+    let sizes = Vec.new<u64>()
+    let pos = 260 + meta
+    sizes.push(pos)
+    for _ in 0..parts {
+        if src.len() - pos < 4 { fail invalid_delta() }
+        let size = std.bytes.load_u32_le(src,pos).to_u64()
+        pos += 4
+        if size < 16 || size > src.len() - pos || size & 1 != 0 { fail invalid_delta() }
+        pos += size
+        sizes.push(pos)
+    }
+    if pos != src.len() { fail invalid_delta() }
+    let table = ans_lookup(src[260..meta+260], groups)?
+    let out = std.bytes.Bytes.zeroed(n)
+    let failed = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, n), ANS_BLOCK, |i, mut dst| {
+        if !ans_decode_block(src[sizes[i]+4..sizes[i+1]], mut dst, table, src[4..260]) {
+            failed.store(1, .Release)
+        }
+    })
+    if failed.load(.Acquire) != 0 { fail invalid_delta() }
+    move out
+}

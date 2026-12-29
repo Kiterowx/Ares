@@ -1,0 +1,34 @@
+namespace ares
+
+@derive(Copy)
+priv enum Phrase {
+    Empty, Apply, Create, Identity, Help, SystemLanguage, MenuError, LanguageError, ProgramChanged,
+    OpenPatch, DropPatch, ApplyPatch, CreatePatch, Patch, Base, Target, SaveAs, Browse,
+    ChooseOutput, AuthorId, Remember, Remembered, Matched, Format, SignedFormat, RawFormat,
+    Unsigned, UnsignedHash, NoAuthor, CopyHash, Verify, Cancel, Close, Import, Export,
+    IdHint, Manifest, PatchHint, BaseHint, TargetHint, OutputHint, PatchOutputHint,
+    AllFiles, PatchFiles, SignedFile, XdeltaFile, DropCount, InvalidPath, MyIdentity, MyId,
+    NoId, IdPurpose, PublishId, CopyId, NewId, SavedAuthors, NoAuthors, ForgetTip, ForgetAll,
+    Forget, ForgetQuestion, Forgotten, ForgetAllQuestion, ForgotAll, CreateQuestion, IdReady,
+    IdCopied, HashCopied, IdSaveError, GuideApply, GuideId, GuideCreate, GuideXdelta,
+    NeedBase, NeedPair, RawExtension, AresExtension, RawCreated, SignedCreated, NeedPatch,
+    NeedId, WrongId, ImportTitle, ImportQuestion, SelectFile, Reference, SaveSigned,
+    Imported, SaveRaw, Exported, CompareHash, PatchOnly, Verified, NeedOutput, RiskTitle,
+    RiskQuestion, Save, RawQuestion, Unpinned, Saved, Cancelled, ReadingBase, Matching, CheckingBase,
+    CheckingPatch, CheckingOutput, SavingResult, Applying, Signing, SavingPatch,
+    CheckingTarget, Importing, Exporting, CheckingExport, Missing, Access, InUse, Exists,
+    DiskFull, DiskRequired, ChooseFile, ChooseFolder, InvalidName, BadPath, RegularFile,
+    OpenError, SizeError, SeekError, ReadError, Incomplete, ReadBeyond, WriteError,
+    WriteIncomplete, ZoneRead, ZoneUnavailable, ZoneWrite, TempName, TempFile, FlushError,
+    WrongLength, PublishError, TruncateError, WriteStopped, VerifyStopped, WindowError,
+    ControlError, PickerError, DllError, BadAres, BadDelta, HeaderError, BadTable,
+    BadCompression, BadWindow, LzmaMemory, BadLzma, BadAdler, BadSourceBlake, BadTargetBlake,
+    DeltaChanged, WrongBaseSize, WrongBase, WrongOutput, WrongReference, NeedKey, HashOpen,
+    HashStart, HashError, StoreError, KeyError, PqQuery, KeyCreate, PqSetup, KeyPolicy,
+    KeySave, PqMissing, PublicKey, SignError, KeyLength, KeyRejected, InvalidSignature,
+    AuthorsRead, AuthorsFull, AuthorsWrite, AuthorsDelete, SavedIds, OriginalPicker,
+    UpdatedPicker,
+    InputChanged, HybridRequired, InvalidHash, LimitExceeded, ActiveNeedsHash, ActiveBlocked, HashRequired,
+    CheckingDisk, ExpectedHash, HashHint, MatchedHash, PrivateKeyError, BadArguments, AuthorRisk, IdentityConflict,
+    Secret, Again, PasswordHint, StoreUnsupported, PrivateTemp
+}

@@ -1,0 +1,103 @@
+namespace ares
+
+priv const LANGUAGES: [str; 6] = ["English", "Español", "日本語", "Português", "简体中文", "Русский"]
+priv const LANGUAGE_TAGS: [str; 6] = ["en", "es", "ja", "pt-BR", "zh-Hans", "ru"]
+priv const LANG_VALUE: str = "Language"
+
+priv fn system_language(id: u16) -> u64 {
+    match id & 0x3ff {
+        10 => 2
+        17 => 3
+        22 => 4
+        4 => 5
+        25 => 6
+        _ => 1
+    }
+}
+
+priv fn language_tag(path: str) -> str needs { Host } {
+    let buf = Vec.filled<u16>(16, 0)
+    let n: u32 = 32
+    if Host.reg_read(HKCU, wide(path), wide(LANG_VALUE), 2, 0, mut buf.view_of_mut(), mut n) == 0 {
+        return from_wide(buf)
+    }
+    ""
+}
+
+priv fn saved_language() -> u64 needs { Host } {
+    let tag = language_tag(TRUST_PATH)
+    if tag.is_empty() { tag = language_tag("${TRUST_PATH}\\Installer") }
+    for i in 0..LANGUAGES.len() {
+        if tag == LANGUAGE_TAGS[i] { return i + 1 }
+    }
+    0
+}
+
+priv fn set_language(hwnd: u64, choice: u64) needs { Host } {
+    store(hwnd, "manual", choice)
+    store(hwnd, "language", if choice == 0 { system_language(Host.user_language()) } else { choice })
+}
+
+priv fn save_language(choice: u64) needs { Host } fails { Issue } {
+    let tag = wide(if choice == 0 { "system" } else { LANGUAGE_TAGS[choice - 1].clone() })
+    let code = Host.reg_write(HKCU, wide(TRUST_PATH), wide(LANG_VALUE), 1, tag, (tag.len() * 2).to_u32())
+    if code != 0 { fail with_detail(.LanguageError, "$code") }
+}
+
+priv fn language(hwnd: u64) -> u64 needs { Host } {
+    if hwnd != 0 {
+        let n = prop(hwnd, "language")
+        if n > 0 && n <= LANGUAGES.len() { return n }
+    }
+    let saved = saved_language()
+    if saved == 0 { system_language(Host.user_language()) } else { saved }
+}
+
+priv fn tr(hwnd: u64, id: Phrase) -> str needs { Host } {
+    match language(hwnd) {
+        2 => spanish(id)
+        3 => japanese(id)
+        4 => portuguese(id)
+        5 => chinese(id)
+        6 => russian(id)
+        _ => english(id)
+    }
+}
+
+priv fn describe(hwnd: u64, message: Notice) -> str needs { Host } {
+    let action = tr(hwnd, message.id)
+    let detail: Phrase = match message.os {
+        2 | 3 => .Missing
+        5 => .Access
+        32 | 33 => .InUse
+        80 | 183 => .Exists
+        112 => .DiskFull
+        _ => .Empty
+    }
+    let result = action
+    if !(detail is .Empty) { result = "$result ${tr(hwnd, detail)}" }
+    if message.os != 0 { result = "$result (${message.os})" }
+    if !message.arg.is_empty() { result = "$result  ·  ${message.arg}" }
+    move result
+}
+
+priv fn language_menu(hwnd: u64, pages: Pages) needs { Host } fails { Issue } {
+    let menu = Host.popup()
+    if menu == 0 { fail io_error(.MenuError) }
+    defer { let _ = Host.end_menu(menu) }
+    let current = prop(hwnd, "manual")
+    for i in 0..(LANGUAGES.len() + 1) {
+        let title = if i == 0 { tr(hwnd, .SystemLanguage) } else { LANGUAGES[i - 1].clone() }
+        let flags: u32 = if current == i { 8 } else { 0 }
+        if Host.menu_item(menu, flags, i + 1, wide(title)) == 0 { fail io_error(.MenuError) }
+        if i == 0 { let _ = Host.menu_item(menu, 0x800, 0, wide("")) }
+    }
+    let r = Rect {}
+    if Host.bounds(item(hwnd, 105), mut r) == 0 { fail io_error(.MenuError) }
+    let selected = Host.show_menu(menu, 0x188, r.right, r.bottom, 0, hwnd, 0)
+    if selected <= 0 || selected.to_u64() > LANGUAGES.len() + 1 { return }
+    let choice = selected.to_u64() - 1
+    save_language(choice)?
+    set_language(hwnd, choice)
+    localize(hwnd, pages)
+}

@@ -1,0 +1,125 @@
+namespace ares
+
+priv struct Huffman {
+    max: u64 = 0
+    first: [u64; 21] = [0; 21]
+    count: [u64; 21] = [0; 21]
+    offset: [u64; 21] = [0; 21]
+    symbols: [u8; 256] = [0; 256]
+}
+
+priv fn tree(lengths: [u8]) -> Huffman fails { Issue } {
+    let t = Huffman {}
+    if lengths.len() > 256 { fail invalid_delta() }
+    for len in lengths {
+        let k = len.to_u64()
+        if k > 20 { fail invalid_delta() }
+        t.count[k] += 1
+        t.max = std.num.max(t.max, k)
+    }
+    let start: u64 = 0
+    let index: u64 = 0
+    for k in 1..=t.max {
+        if start + t.count[k] > (1u64 << k) { fail invalid_delta() }
+        t.first[k] = start
+        t.offset[k] = index
+        start = (start + t.count[k]) << 1
+        for j in 0..lengths.len() {
+            if lengths[j].to_u64() == k {
+                t.symbols[index] = j.to_u8()
+                index += 1
+            }
+        }
+    }
+    move t
+}
+
+priv fn bits(b: [u8], mut at: u64, count: u64) -> u64 fails { Issue } {
+    if at + count > b.len() * 8 { fail invalid_delta() }
+    let v: u64 = 0
+    for _ in 0..count {
+        v = (v << 1) | ((b[at >> 3].to_u64() >> (at & 7)) & 1)
+        at += 1
+    }
+    v
+}
+
+priv fn symbol(b: [u8], mut at: u64, t: Huffman) -> u8 fails { Issue } {
+    let v: u64 = 0
+    for k in 1..=t.max {
+        if at >> 3 >= b.len() { fail invalid_delta() }
+        v = (v << 1) | ((b[at >> 3].to_u64() >> (at & 7)) & 1)
+        at += 1
+        if v >= t.first[k] && v - t.first[k] < t.count[k] {
+            return t.symbols[t.offset[k] + (v - t.first[k])]
+        }
+    }
+    fail invalid_delta()
+}
+
+priv fn move_front(b: [u8], mut at: u64, t: Huffman, mut order: [u8], n: u64, grouped: bool) -> std.bytes.Bytes fails { Issue } {
+    let result = std.bytes.Bytes.with_capacity(n)
+    let repeat: u64 = 0
+    let shift: u64 = 0
+    while result.len() < n {
+        if grouped && result.len() >= 256 && result.byte(result.len() - 256) == 0 {
+            result.push_byte(0)
+            continue
+        }
+        if repeat == 0 {
+            let x = symbol(b, mut at, t)?.to_u64()
+            if x < 2 {
+                if shift >= 32 { fail invalid_delta() }
+                repeat = (x + 1) << shift
+                shift += 1
+            } else {
+                let i = x - 1
+                if i >= order.len() { fail invalid_delta() }
+                let item = order[i]
+                while i > 0 {
+                    order[i] = order[i - 1]
+                    i -= 1
+                }
+                order[0] = item
+                shift = 0
+                repeat = 1
+            }
+        }
+        result.push_byte(order[0])
+        repeat -= 1
+    }
+    if repeat != 0 { fail invalid_delta() }
+    move result
+}
+
+priv fn huffman(b: [u8], n: u64) -> std.bytes.Bytes fails { Issue } {
+    let at: u64 = 0
+    let groups = bits(b, mut at, 3)? + 1
+    let width = if groups == 1 { n } else { (bits(b, mut at, 5)? + 1) * 5 }
+    let segments = 1 + (n - 1) / width
+    let count = bits(b, mut at, 4)? + 7
+    let prefix: [u8; 22] = [0; 22]
+    for i in 0..count { prefix[i] = bits(b, mut at, 4)?.to_u8() }
+    let table = tree(prefix)?
+    let order: [u8; 21] = [0, 4, 5, 6, 7, 8, 9, 10, 3, 11, 2, 12, 13, 1, 14, 15, 16, 17, 18, 19, 20]
+    let lengths = move_front(b, mut at, table, mut order, 256 * groups, true)?
+    let trees = Vec.new<Huffman>()
+    for i in 0..groups { trees.push(tree(lengths.view_range(i * 256, (i + 1) * 256))?) }
+    let selectors = std.bytes.Bytes.zeroed(1)
+    if groups > 1 {
+        let sizes: [u8; 9] = [0; 9]
+        for i in 0..=groups { sizes[i] = bits(b, mut at, 3)?.to_u8() }
+        let t = tree(sizes)?
+        let ids: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        selectors = move_front(b, mut at, t, mut ids, segments, false)?
+    }
+    let output = std.bytes.Bytes.with_capacity(n)
+    for j in 0..segments {
+        let g = selectors.byte(j).to_u64()
+        if g >= groups { fail invalid_delta() }
+        let len = std.num.min(n - output.len(), width)
+        for _ in 0..len { output.push_byte(symbol(b, mut at, trees[g])?) }
+    }
+    if (at + 7) / 8 != b.len() { fail invalid_delta() }
+    move output
+}

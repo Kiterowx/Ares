@@ -1,0 +1,236 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Ares" Manufacturer="Ares" Version="0.4.1" Language="1033" Codepage="65001"
+           Scope="perUser" InstallerVersion="500" Compressed="yes"
+           UpgradeCode="DF775D2C-DB92-4B35-86AF-46B7620DD91F">
+    <MajorUpgrade IgnoreLanguage="yes" DowngradeErrorMessage="[UiNewer]" />
+    <Launch Condition="Installed OR (VersionNT64 AND WindowsBuild &gt;= 9600)" Message="[UiRequires]" />
+    <?define Locales="ES;EN;JA;PT;ZH;RU" ?>
+    <?define Labels="Language;InstallTitle;Welcome;Install;Installing;Progress;FinishTitle;Finish;InUse;Retry;Ignore;Error;Abort;No;Ok;Yes;Failed;Cancel;Close;Cancelled;Back" ?>
+    <Property Id="ARES_LANG" Secure="yes" />
+    <Property Id="ARES_PREVIOUS">
+      <RegistrySearch Id="PreviousLanguage" Root="HKCU" Key="Software\Ares\Installer"
+                      Name="Language" Type="raw" Bitness="always64" />
+    </Property>
+    <?foreach Loc in $(var.Locales)?>
+      <SetProperty Id="ARES_LANG" Action="Use$(var.Loc)" Value="$(var.Loc)" After="AppSearch"
+                   Condition='NOT ARES_LANG AND ARES_PREVIOUS = "!(loc.$(var.Loc)_Tag)"' />
+    <?endforeach?>
+    <?define Detect="NOT ARES_LANG AND NOT ARES_PREVIOUS" ?>
+    <SetProperty Id="ARES_LANG" Action="WindowsES" Value="ES" After="AppSearch"
+                 Condition="$(var.Detect) AND UserLanguageID &gt;&lt; 8 AND UserLanguageID &gt;&lt; 2 AND NOT (UserLanguageID &gt;&lt; 1013)" />
+    <SetProperty Id="ARES_LANG" Action="WindowsJA" Value="JA" After="AppSearch"
+                 Condition="$(var.Detect) AND UserLanguageID &gt;&lt; 16 AND UserLanguageID &gt;&lt; 1 AND NOT (UserLanguageID &gt;&lt; 1006)" />
+    <SetProperty Id="ARES_LANG" Action="WindowsPT" Value="PT" After="AppSearch"
+                 Condition="$(var.Detect) AND UserLanguageID &gt;&lt; 16 AND UserLanguageID &gt;&lt; 4 AND UserLanguageID &gt;&lt; 2 AND NOT (UserLanguageID &gt;&lt; 1001)" />
+    <SetProperty Id="ARES_LANG" Action="WindowsZH" Value="ZH" After="AppSearch"
+                 Condition="$(var.Detect) AND UserLanguageID &gt;&lt; 4 AND NOT (UserLanguageID &gt;&lt; 1019)" />
+    <SetProperty Id="ARES_LANG" Action="WindowsRU" Value="RU" After="AppSearch"
+                 Condition="$(var.Detect) AND UserLanguageID &gt;&lt; 16 AND UserLanguageID &gt;&lt; 8 AND UserLanguageID &gt;&lt; 1 AND NOT (UserLanguageID &gt;&lt; 998)" />
+
+    <?foreach Key in $(var.Labels);Tag;FileType;Newer;Requires;Extracted?>
+      <Property Id="Ui$(var.Key)" Value="!(loc.EN_$(var.Key))" />
+    <?endforeach?>
+    <?foreach Loc in ES;JA;PT;ZH;RU?>
+      <?foreach Key in Newer;Requires?>
+        <SetProperty Id="Ui$(var.Key)" Action="Launch$(var.Loc)$(var.Key)" Before="LaunchConditions"
+                     Value="!(loc.$(var.Loc)_$(var.Key))" Condition='ARES_LANG = "$(var.Loc)"' />
+      <?endforeach?>
+      <?foreach Key in Language;Cancel;Cancelled;Close;Failed?>
+        <SetProperty Id="Ui$(var.Key)" Action="Start$(var.Loc)$(var.Key)" Before="CostInitialize" Sequence="ui"
+                     Value="!(loc.$(var.Loc)_$(var.Key))" Condition='ARES_LANG = "$(var.Loc)"' />
+      <?endforeach?>
+      <?foreach Key in Tag;FileType?>
+        <SetProperty Id="Ui$(var.Key)" Action="Save$(var.Loc)$(var.Key)" Before="CostInitialize" Sequence="execute"
+                     Value="!(loc.$(var.Loc)_$(var.Key))" Condition='ARES_LANG = "$(var.Loc)"' />
+      <?endforeach?>
+    <?endforeach?>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Binary Id="Shield" SourceFile="recursos\Instalar.ico" />
+    <Icon Id="AresIcon" SourceFile="Ares.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AresIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Ares">
+          <Component Id="App" Guid="99423622-9D7D-4751-B302-3A72C0C10096">
+            <File Id="AresExe" Source="Ares.exe" />
+            <File Id="AresCli" Source="ares-cli.exe" />
+            <Shortcut Id="StartAres" Directory="ProgramMenuFolder" Name="Ares" Target="[#AresExe]"
+                      WorkingDirectory="INSTALLFOLDER" />
+            <File Id="Notices" Source="THIRD-PARTY-NOTICES.txt" />
+            <RegistryValue Root="HKCU" Key="Software\Ares\Installer" Name="Version"
+                           Type="string" Value="[ProductVersion]" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\Ares\Installer" Name="Language"
+                           Type="string" Value="[UiTag]" />
+            <RemoveFolder Id="RemoveApp" On="uninstall" />
+            <RemoveFolder Id="RemoveProgramsIfEmpty" Directory="LocalPrograms" On="uninstall" />
+
+            <RegistryKey Root="HKCU" Key="Software\Classes\Ares.Patch.1">
+              <RegistryValue Type="string" Value="[UiFileType]" />
+              <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#AresExe]&quot;,1" />
+              <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#AresExe]&quot; &quot;%1&quot;" />
+            </RegistryKey>
+            <RegistryValue Root="HKCU" Key="Software\Classes\.ares\OpenWithProgids"
+                           Name="Ares.Patch.1" Type="string" Value="" />
+            <RegistryKey Root="HKCU" Key="Software\Classes\Ares.VCDIFF.1">
+              <RegistryValue Type="string" Value="xdelta / VCDIFF" />
+              <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#AresExe]&quot;,1" />
+              <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[#AresExe]&quot; &quot;%1&quot;" />
+            </RegistryKey>
+            <RegistryValue Root="HKCU" Key="Software\RegisteredApplications" Name="Ares.Patch"
+                           Type="string" Value="Software\Ares\Capabilities" />
+            <RegistryKey Root="HKCU" Key="Software\Ares\Capabilities">
+              <RegistryValue Name="ApplicationName" Type="string" Value="Ares" />
+              <RegistryValue Name="ApplicationDescription" Type="string" Value="[UiFileType] / xdelta / VCDIFF" />
+              <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#AresExe]&quot;,0" />
+              <RegistryValue Key="FileAssociations" Name=".ares" Type="string" Value="Ares.Patch.1" />
+            </RegistryKey>
+            <?foreach Ext in xdelta;xdelta3;vcdiff;vcd?>
+              <RegistryValue Root="HKCU" Key="Software\Classes\.$(var.Ext)\OpenWithProgids"
+                             Name="Ares.VCDIFF.1" Type="string" Value="" />
+              <RegistryValue Root="HKCU" Key="Software\Ares\Capabilities\FileAssociations"
+                             Name=".$(var.Ext)" Type="string" Value="Ares.VCDIFF.1" />
+            <?endforeach?>
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Ares" Title="Ares" Level="1">
+      <ComponentRef Id="App" />
+    </Feature>
+    <EnsureTable Id="ListBox" />
+    <Property Id="ErrorDialog" Value="Failure" />
+    <Property Id="DefaultUIFont" Value="Regular" />
+    <UI>
+      <TextStyle Id="Regular" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="Heading" FaceName="Segoe UI" Size="14" Bold="yes" Red="63" Green="23" Blue="28" />
+      <Dialog Id="Language" Width="332" Height="156" Title="Ares">
+        <Control Id="Logo" Type="Icon" X="17" Y="9" Width="24" Height="24" Text="Shield" />
+        <Control Id="Header" Type="Text" X="49" Y="11" Width="256" Height="26" Text="{\Heading}[UiLanguage]" />
+        <Control Id="PickES" Type="PushButton" X="18" Y="42" Width="94" Height="26" Text="!(loc.ES_Name)" />
+        <Control Id="PickEN" Type="PushButton" X="119" Y="42" Width="94" Height="26" Text="!(loc.EN_Name)" />
+        <Control Id="PickJA" Type="PushButton" X="220" Y="42" Width="94" Height="26" Text="!(loc.JA_Name)" />
+        <Control Id="PickPT" Type="PushButton" X="18" Y="76" Width="94" Height="26" Text="!(loc.PT_Name)" />
+        <Control Id="PickZH" Type="PushButton" X="119" Y="76" Width="94" Height="26" Text="!(loc.ZH_Name)" />
+        <Control Id="PickRU" Type="PushButton" X="220" Y="76" Width="94" Height="26" Text="!(loc.RU_Name)" />
+        <Control Id="Line" Type="Line" X="0" Y="114" Width="332" Height="1" />
+        <Control Id="Cancel" Type="PushButton" X="240" Y="124" Width="74" Height="21" Cancel="yes" Text="[UiCancel]">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <?foreach Loc in $(var.Locales)?>
+        <Publish Dialog="Language" Control="Pick$(var.Loc)" Property="ARES_LANG" Value="$(var.Loc)" Order="1" />
+        <?foreach Key in $(var.Labels)?>
+          <Publish Dialog="Language" Control="Pick$(var.Loc)" Property="Ui$(var.Key)"
+                   Value="!(loc.$(var.Loc)_$(var.Key))" Order="2" />
+        <?endforeach?>
+        <Publish Dialog="Language" Control="Pick$(var.Loc)" Event="NewDialog" Value="Welcome" Order="3" />
+      <?endforeach?>
+      <Dialog Id="Welcome" Width="332" Height="156" Title="Ares">
+        <Control Id="Logo" Type="Icon" X="17" Y="9" Width="24" Height="24" Text="Shield" />
+        <Control Id="Header" Type="Text" X="49" Y="11" Width="254" Height="26" Text="{\Heading}[UiInstallTitle]" />
+        <Control Id="Message" Type="Text" X="18" Y="53" Width="296" Height="44"
+                 Text="[UiWelcome]" />
+        <Control Id="Line" Type="Line" X="0" Y="114" Width="332" Height="1" />
+        <Control Id="Back" Type="PushButton" X="18" Y="124" Width="108" Height="21" Text="[UiBack]">
+          <Publish Event="NewDialog" Value="Language" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="156" Y="124" Width="76" Height="21" Default="yes" Text="[UiInstall]">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="240" Y="124" Width="74" Height="21" Cancel="yes" Text="[UiCancel]">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Installing" Width="332" Height="156" Title="Ares" Modeless="yes">
+        <Control Id="Logo" Type="Icon" X="17" Y="9" Width="24" Height="24" Text="Shield" />
+        <Control Id="Header" Type="Text" X="49" Y="11" Width="254" Height="26" Text="{\Heading}[UiInstalling]" />
+        <Control Id="Message" Type="Text" X="18" Y="44" Width="296" Height="32"
+                 Text="[UiProgress]" />
+        <Control Id="Progress" Type="ProgressBar" X="18" Y="82" Width="296" Height="10" TabSkip="yes">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="240" Y="124" Width="74" Height="21" Cancel="yes" Text="[UiCancel]">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Finish" Width="332" Height="156" Title="Ares">
+        <Control Id="Logo" Type="Icon" X="17" Y="9" Width="24" Height="24" Text="Shield" />
+        <Control Id="Header" Type="Text" X="49" Y="11" Width="254" Height="26" Text="{\Heading}[UiFinishTitle]" />
+        <Control Id="Message" Type="Text" X="18" Y="53" Width="296" Height="44" Text="[UiFinish]" />
+        <Control Id="Close" Type="PushButton" X="240" Y="124" Width="74" Height="21" Default="yes" Cancel="yes" Text="[UiClose]">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="FilesInUse" Width="320" Height="200" Title="Ares">
+        <Control Id="Header" Type="Text" X="15" Y="16" Width="290" Height="34" Text="[UiInUse]" />
+        <Control Id="Apps" Type="ListBox" X="15" Y="54" Width="290" Height="94" Property="FileInUseProcess" />
+        <Control Id="Retry" Type="PushButton" X="75" Y="163" Width="72" Height="21" Default="yes" Text="[UiRetry]">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="154" Y="163" Width="72" Height="21" Text="[UiIgnore]">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="233" Y="163" Width="72" Height="21" Cancel="yes" Text="[UiCancel]">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Failure" Width="330" Height="165" Title="Ares" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="15" Y="14" Width="300" Height="100" TabSkip="no" Text="[UiError]" />
+        <Control Id="A" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiAbort]">
+          <Publish Event="EndDialog" Value="ErrorAbort" />
+        </Control>
+        <Control Id="C" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiCancel]">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+        <Control Id="I" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiIgnore]">
+          <Publish Event="EndDialog" Value="ErrorIgnore" />
+        </Control>
+        <Control Id="N" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiNo]">
+          <Publish Event="EndDialog" Value="ErrorNo" />
+        </Control>
+        <Control Id="O" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiOk]" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="ErrorOk" />
+        </Control>
+        <Control Id="R" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiRetry]">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="Y" Type="PushButton" X="130" Y="127" Width="70" Height="21" Text="[UiYes]">
+          <Publish Event="EndDialog" Value="ErrorYes" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Cancelled" Width="312" Height="110" Title="Ares">
+        <Control Id="Details" Type="Text" X="16" Y="18" Width="280" Height="38" Text="[UiCancelled]" />
+        <Control Id="Close" Type="PushButton" X="226" Y="72" Width="70" Height="21" Default="yes" Cancel="yes" Text="[UiClose]">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="Failed" Width="312" Height="110" Title="Ares">
+        <Control Id="Details" Type="Text" X="16" Y="18" Width="280" Height="38" Text="[UiFailed]" />
+        <Control Id="Close" Type="PushButton" X="226" Y="72" Width="70" Height="21" Default="yes" Cancel="yes" Text="[UiClose]">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="AdminEnd" Width="312" Height="110" Title="Ares">
+        <Control Id="Details" Type="Text" X="16" Y="18" Width="280" Height="38" Text="[UiExtracted]" />
+        <Control Id="Close" Type="PushButton" X="226" Y="72" Width="70" Height="21" Default="yes" Cancel="yes" Text="[UiClose]">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <AdminUISequence>
+        <Show Dialog="AdminEnd" OnExit="success" />
+        <Show Dialog="Cancelled" OnExit="cancel" />
+        <Show Dialog="Failed" OnExit="error" />
+      </AdminUISequence>
+      <InstallUISequence>
+        <Show Dialog="Cancelled" OnExit="cancel" />
+        <Show Dialog="Failed" OnExit="error" />
+        <Show Dialog="Language" Before="Installing" Condition="NOT Installed" />
+        <Show Dialog="Installing" Before="ExecuteAction" Condition="NOT Installed" />
+        <Show Dialog="Finish" OnExit="success" Condition="NOT Installed AND NOT REMOVE" />
+      </InstallUISequence>
+    </UI>
+  </Package>
+</Wix>

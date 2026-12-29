@@ -1,0 +1,47 @@
+Package {
+    name: "ares"
+    version: "0.4.1"
+    entry: "ares.main"
+    ffi: Ffi {
+        symbols: [
+            "ares_image_ok", "ares_arguments", "ares_console_init", "ares_console_text", "ares_cancelled", "ares_progress",
+            "GetFileInformationByHandle", "GetVolumeInformationByHandleW",
+            "ares_verify_pq", "ares_download_zone", "AssocIsDangerous", "SetDefaultDllDirectories",
+            "GetUserDefaultUILanguage", "CreatePopupMenu", "AppendMenuW", "TrackPopupMenu",
+            "DestroyMenu", "GetWindowRect", "TaskDialogIndirect", "ares_address",
+            "GetLastError", "GetTickCount64", "CreateFileW", "GetFileType", "GetFileInformationByHandleEx",
+            "GetFileSizeEx", "SetFilePointerEx", "ReadFile", "WriteFile",
+            "SetFileInformationByHandle", "FlushFileBuffers", "CloseHandle", "GetFileAttributesW",
+            "GetFullPathNameW", "BCryptGenRandom", "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider",
+            "BCryptCreateHash", "BCryptHashData", "BCryptFinishHash", "BCryptDestroyHash",
+            "CharPrevW", "NCryptOpenStorageProvider", "NCryptFreeObject", "NCryptDeleteKey", "NCryptOpenKey",
+            "NCryptCreatePersistedKey", "NCryptSetProperty", "NCryptFinalizeKey", "NCryptExportKey",
+            "NCryptIsAlgSupported", "NCryptGetProperty",
+            "NCryptSignHash", "BCryptImportKeyPair", "BCryptVerifySignature", "BCryptDestroyKey",
+            "GetDiskFreeSpaceExW", "ares_window", "GetModuleHandleW", "RegisterClassExW",
+            "CreateWindowExW", "DefWindowProcW", "SendMessageW", "PostMessageW",
+            "DestroyWindow", "PostQuitMessage", "ShowWindow", "UpdateWindow",
+            "InvalidateRect", "RedrawWindow", "GetMessageW", "PeekMessageW",
+            "TranslateMessage", "DispatchMessageW", "IsDialogMessageW", "GetDlgItem",
+            "GetDlgCtrlID", "SetFocus", "GetFocus", "EnableWindow",
+            "IsWindowEnabled", "SetWindowTextW", "GetWindowTextLengthW", "GetWindowTextW",
+            "GetPropW", "SetPropW", "RemovePropW", "MessageBoxW",
+            "LoadCursorW", "SetCursor", "LoadIconW", "AdjustWindowRectEx",
+            "SystemParametersInfoW", "SetProcessDPIAware", "BeginPaint", "EndPaint",
+            "GetDC", "ReleaseDC", "GetDeviceCaps", "GetStockObject",
+            "SetDCBrushColor", "CreateSolidBrush", "SelectObject", "DeleteObject",
+            "RoundRect", "FillRect", "GetClientRect", "LoadImageW",
+            "DrawIconEx", "GetSysColor", "CreateCompatibleDC", "CreateCompatibleBitmap",
+            "BitBlt", "DeleteDC", "GetKeyState",
+            "CreateFontW", "SetTextColor", "SetBkColor", "SetBkMode",
+            "GetGlyphIndicesW", "GetTextExtentPoint32W", "DrawTextW", "DrawFocusRect", "DragAcceptFiles", "DragQueryFileW",
+            "DragFinish", "GetOpenFileNameW", "GetSaveFileNameW", "CommDlgExtendedError",
+            "RegGetValueW", "RegSetKeyValueW", "RegDeleteKeyValueW", "ReOpenFile",
+            "CreateEventW", "SetEvent", "WaitForSingleObject",
+        ]
+        windows: Link {
+            libs: ["kernel32", "user32", "shell32", "shlwapi", "comdlg32", "advapi32", "gdi32", "comctl32", "bcrypt", "ncrypt"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

@@ -1,0 +1,34 @@
+namespace ares
+
+priv fn algorithm(name: str) -> u64 needs { Host } fails { Issue } {
+    let handle: u64 = 0
+    let code = Host.open_algorithm(mut handle, wide(name), 0, 0)
+    if code != 0 { fail with_detail(.HashOpen, "$name ($code)") }
+    handle
+}
+
+priv fn close_algorithm(handle: u64) needs { Host } {
+    let _ = Host.close_algorithm(handle, 0)
+}
+
+priv fn hash_begin() -> u64 needs { Host } fails { Issue } {
+    let alg = algorithm("SHA256")?
+    defer close_algorithm(alg)
+    let h: u64 = 0
+    if Host.hash_create(alg, mut h, 0, 0, 0, 0, 0) != 0 { fail issue(.HashStart) }
+    h
+}
+
+priv fn hash_drop(h: u64) needs { Host } { let _ = Host.hash_destroy(h) }
+
+priv fn absorb(h: u64, data: [u8]) needs { Host } fails { Issue } {
+    if data.len() > 0 && Host.hash_data(h, data, data.len().to_u32(), 0) != 0 {
+        fail issue(.HashError)
+    }
+}
+
+priv fn digest(h: u64) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let result = std.bytes.Bytes.zeroed(32)
+    if Host.hash_finish(h, mut result.slice_mut(0, 32), 32, 0) != 0 { fail issue(.HashError) }
+    move result
+}

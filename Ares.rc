@@ -1,0 +1,57 @@
+#pragma code_page(65001)
+1 24 "Ares.manifest"
+101 ICON "Ares.ico"
+102 ICON "Parche.ico"
+103 ICON "recursos/Nombre.ico"
+104 ICON "recursos/Portada.ico"
+110 ICON "recursos/aplicar.ico"
+111 ICON "recursos/crear.ico"
+112 ICON "recursos/identidad.ico"
+113 ICON "recursos/guia.ico"
+114 ICON "recursos/aplicar-oro.ico"
+115 ICON "recursos/crear-oro.ico"
+116 ICON "recursos/identidad-oro.ico"
+117 ICON "recursos/guia-oro.ico"
+118 ICON "recursos/abrir.ico"
+119 ICON "recursos/escudo.ico"
+120 ICON "recursos/documento.ico"
+121 ICON "recursos/guardar.ico"
+122 ICON "recursos/aviso.ico"
+123 ICON "recursos/correcto.ico"
+124 ICON "recursos/flecha.ico"
+125 ICON "recursos/copiar.ico"
+126 ICON "recursos/clave.ico"
+127 ICON "recursos/idioma.ico"
+128 ICON "recursos/menu.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,4,1,0
+PRODUCTVERSION 0,4,1,0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "0C0A04B0"
+        BEGIN
+#ifdef ARES_CLI
+            VALUE "FileDescription", "Ares CLI"
+            VALUE "OriginalFilename", "ares-cli.exe"
+#else
+            VALUE "FileDescription", "Ares"
+            VALUE "OriginalFilename", "Ares.exe"
+#endif
+            VALUE "FileVersion", "0.4.1.0"
+            VALUE "InternalName", "Ares"
+            VALUE "ProductName", "Ares"
+            VALUE "ProductVersion", "0.4.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0c0a, 1200
+    END
+END

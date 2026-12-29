@@ -1,0 +1,128 @@
+namespace ares
+
+@c_fn("ares_window")
+pub fn procedure(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { Host } {
+    if msg == 0x000f {
+        paint_window(hwnd)
+        return 0
+    }
+    if msg == 0x0014 { return 1 }
+    if msg == 0x002b && wp >= 101 && wp <= 263 {
+        paint_button(hwnd, wp.to_i32())
+        return 1
+    }
+    if msg == 0x001a || msg == 0x0015 {
+        contrast_mode(hwnd)
+        repaint(hwnd)
+    }
+    if msg == 0x0133 || msg == 0x0138 {
+        let id = Host.ctl_id(lp)
+        let state = prop(hwnd, "state")
+        let ink = if id == 254 || id == 284 {
+            if state == 1 { SUCCESS } else if state == 2 { CAUTION } else { MUTED }
+        } else if (id == 250 || id == 251) && prop(hwnd, "format") == 2 { CAUTION }
+        else if id == 255 { SUCCESS }
+        else if (id >= 250 && id <= 252) || (id >= 270 && id < 280 && id % 2 == 1) ||
+            (id >= 281 && id <= 289 && id != 285 && id != 288) || id >= 291 { MUTED }
+        else { INK }
+        let bg = tone(hwnd, if (id >= 201 && id <= 204) || id == 260 || id == 285 || id == 286 { WHITE }
+            else if id >= 290 && id <= 292 { CREAM } else { PAPER })
+        let _ = Host.text_color(wp, tone(hwnd, ink))
+        let _ = Host.bg_color(wp, bg)
+        let _ = Host.brush(wp, bg)
+        return Host.stock(18)
+    }
+    if msg == 0x0020 && wp != hwnd {
+        let id = Host.ctl_id(wp)
+        if (id >= 101 && id <= 105) || (id >= 211 && id <= 234) || (id >= 261 && id <= 263) {
+            let _ = Host.set_cursor(Host.cursor(0, 32649))
+            return 1
+        }
+    }
+    if msg == 0x0111 {
+        let id = wp & 0xffff
+        let event = (wp >> 16) & 0xffff
+        if event == 0x100 || event == 0x200 { let _ = Host.invalidate(hwnd, 0, 0) }
+        if event == 0x300 && id >= 201 && id <= 203 { refresh_path_font(hwnd, id.to_i32()) }
+        if prop(hwnd, "busy") != 0 {
+            if id == 233 || id == 2 { store(hwnd, "cancel", 1) }
+        } else if event == 0x300 && id >= 201 && id <= 204 {
+            let typed = prop(hwnd, "setting") == 0
+            let had_hash = Host.text_len(item(hwnd, 256)) > 0
+            if had_hash {
+                set_text(hwnd, 256, "")
+                layout(hwnd)
+            }
+            if typed && id == 201 && prop(hwnd, "page") == 1 {
+                store(hwnd, "format", 0)
+                author_status(hwnd, 0)
+                for i in 0..3 { set_text(hwnd, 250 + i.to_i32(), "") }
+                layout(hwnd)
+            }
+            if typed && id == 204 {
+                if prop(hwnd, "author") == 1 {
+                    store(hwnd, "remember", 0)
+                    let _ = Host.send(item(hwnd, 214), 0xf1, 0, 0)
+                }
+                author_status(hwnd, 0)
+            }
+            if had_hash || prop(hwnd, "state") != 0 || (typed && (id == 201 || id == 204)) { status(hwnd, "", 0) }
+        } else if event == 0 || (event == 0x200 && (id == 201 || id == 202)) {
+            let _ = Host.post(hwnd, 0x8001, id, event)
+        }
+        return 0
+    }
+    if msg == 0x0233 {
+        if prop(hwnd, "busy") != 0 { Host.drop_end(wp) }
+        else { let _ = Host.post(hwnd, 0x8002, wp, 0) }
+        return 0
+    }
+    if msg == 0x0010 {
+        if prop(hwnd, "busy") != 0 { store(hwnd, "cancel", 1) }
+        else { let _ = Host.destroy(hwnd) }
+        return 0
+    }
+    if msg == 2 {
+        release_resources(hwnd)
+        Host.quit(0)
+        return 0
+    }
+    Host.def(hwnd, msg, wp, lp)
+}
+
+priv fn window() -> u64 needs { Host } fails { Issue } {
+    let _ = Host.dpi()
+    let instance = Host.module(0)
+    let name = wide("Ares.Window.1")
+    defer keep_wide(name)
+    let icon = Host.icon(instance, 101)
+    let small = Host.load_image(instance, 101, 1, 16, 16, 0x8000)
+    let cls = WindowClass {
+        instance, icon, small, cursor: Host.cursor(0, 32512)
+        proc: Host.proc().raw(), name: wide_pointer(name)
+    }
+    if Host.register(cls) == 0 { fail io_error(.WindowError) }
+    let desktop = Host.dc(0)
+    let dpi = Host.caps(desktop, 88)
+    let _ = Host.release(0, desktop)
+    let area = Rect { right: 1280, bottom: 720 }
+    let _ = Host.workarea(48, 0, mut area, 0)
+    let width = area.right - area.x
+    let height = area.bottom - area.y
+    let fit = std.num.min((width - 30) * 100 / WIDTH, (height - 60) * 100 / HEIGHT)
+    let scale = std.num.max(60, std.num.min(fit, (dpi * 100 + 48) / 96))
+    let style: u32 = 0x02ca0000
+    let r = coords(scale, 0, 0, WIDTH, HEIGHT)
+    let _ = Host.adjust(mut r, style, 0, 0)
+    let w = r.right - r.x
+    let h = r.bottom - r.y
+    let hw = Host.create(0, name, wide("Ares"), style, area.x + (width - w) / 2, area.y + (height - h) / 2, w, h, 0, 0, instance, 0)
+    if hw == 0 { fail io_error(.WindowError) }
+    errdefer { let _ = Host.destroy(hw) }
+    set_language(hw, saved_language())
+    resources(hw, scale)
+    controls(hw)?
+    localize(hw, Pages {})
+    Host.accept(hw, 1)
+    hw
+}

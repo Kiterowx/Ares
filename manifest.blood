@@ -1,0 +1,153 @@
+namespace ares
+
+priv struct Identity { ec: std.bytes.Bytes, pq: std.bytes.Bytes }
+
+priv fn identity(keys: Signer) -> Identity needs { Host } fails { Issue } {
+    if keys.ec == 0 { fail issue(.NeedKey) }
+    let ec = get_public(keys.ec, false)?
+    let pq = if keys.pq == 0 { std.bytes.Bytes.new() } else { get_public(keys.pq, true)? }
+    Identity { ec: move ec, pq: move pq }
+}
+
+priv fn author_id(author: Identity) -> str needs { Host } fails { Issue } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x83)
+    cbor_text(mut b, "Ares ID 1")
+    cbor_bytes(mut b, author.ec)
+    cbor_bytes(mut b, author.pq)
+    let id = std.enc.base64_str(sha256(b)?, .UrlNoPad)
+    "ares1-$id"
+}
+
+priv fn safe_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 1024 || wide(s).len() > 256 || s.ends_with(".") || s.ends_with(" ") { return false }
+    let non_ascii = false
+    let joining = false
+    for ch in std.text.chars(s) {
+        if ch == 0x200c || ch == 0x200d {
+            if !non_ascii || joining { return false }
+            joining = true
+            continue
+        }
+        non_ascii = ch >= 0xa0
+        if joining && !non_ascii { return false }
+        joining = false
+        if ch < 32 || (ch >= 127 && ch <= 159) || ch == 0x061c || ch == 0x200b || ch == 0x200e || ch == 0x200f || ch == 0xfeff ||
+            (ch >= 0x2028 && ch <= 0x202e) || (ch >= 0x2060 && ch <= 0x206f) ||
+            ch == 34 || ch == 42 || ch == 47 || ch == 58 || ch == 60 || ch == 62 || ch == 63 || ch == 92 || ch == 124 {
+            return false
+        }
+    }
+    if joining { return false }
+    let end = std.text.find(s, ".") ?? s.len()
+    let head = std.text.ascii_upper_str(std.text.trim_end(s[..end]))
+    if head == "NUL" || head == "CON" || head == "AUX" || head == "PRN" || head == "CONIN$" || head == "CONOUT$" { return false }
+    if head.starts_with("COM") || head.starts_with("LPT") {
+        let suffix = head[3..]
+        if suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+        if suffix.len() == 1 && suffix.byte(0) >= 48 && suffix.byte(0) <= 57 { return false }
+    }
+    true
+}
+
+priv fn file_name(path: str) -> str fails { Issue } {
+    let name = leaf(path)
+    if !safe_name(name) { fail issue(.InvalidName) }
+    name
+}
+
+priv struct Manifest {
+    version: u8 = 1
+    author: Identity
+    base: Fingerprint
+    delta: Fingerprint
+    target: Fingerprint
+    base_name: str
+    target_name: str
+}
+
+priv fn pack_hash(mut b: std.bytes.Bytes, f: Fingerprint) {
+    cbor_number(mut b, 0, f.size)
+    cbor_bytes(mut b, f.sha)
+}
+
+priv fn unpack_hash(b: [u8], mut i: u64) -> Fingerprint fails { Issue } {
+    let n = cbor_read(b, mut i, 0)?
+    let sha = read_blob(b, mut i, 32)?
+    if sha.len() != 32 || n > 0x7fffffffffffffff { fail format_error() }
+    Fingerprint { size: n, sha: move sha }
+}
+
+priv fn pack_manifest(m: Manifest) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x8c)
+    cbor_text(mut b, "Ares")
+    b.push_byte(m.version)
+    cbor_bytes(mut b, m.author.ec)
+    cbor_bytes(mut b, m.author.pq)
+    pack_hash(mut b, m.base)
+    pack_hash(mut b, m.delta)
+    pack_hash(mut b, m.target)
+    cbor_text(mut b, m.base_name)
+    cbor_text(mut b, m.target_name)
+    move b
+}
+
+priv fn unpack_manifest(b: [u8]) -> Manifest fails { Issue } {
+    let i: u64 = 0
+    expect(b, mut i, 0x8c)?
+    if read_string(b, mut i)? != "Ares" { fail format_error() }
+    let version = cbor_read(b, mut i, 0)?
+    if version != 1 && version != 2 { fail format_error() }
+    let ec = read_blob(b, mut i, 64)?
+    let pq = read_blob(b, mut i, 1952)?
+    if ec.len() != 64 || (pq.len() != 0 && pq.len() != 1952) { fail format_error() }
+    let base = unpack_hash(b, mut i)?
+    let delta = unpack_hash(b, mut i)?
+    let target = unpack_hash(b, mut i)?
+    let original = read_string(b, mut i)?
+    let result = read_string(b, mut i)?
+    if i != b.len() || !safe_name(original) || !safe_name(result) { fail format_error() }
+    Manifest {
+        version: version.to_u8()
+        author: Identity { ec: move ec, pq: move pq }
+        base: move base, delta: move delta, target: move target
+        base_name: original, target_name: result
+    }
+}
+
+priv fn signed_manifest(m: Manifest, keys: Signer) -> std.bytes.Bytes needs { Host } fails { Issue } {
+    let data = pack_manifest(m)
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x82)
+    cbor_bytes(mut body, data)
+    if keys.pq != 0 { cbor_bytes(mut body, sign_envelope(keys.pq, data, true)?) }
+    else { body.push_byte(0x40) }
+    sign_envelope(keys.ec, body, false)?
+}
+
+priv struct Verified {
+    manifest: Manifest
+    id: str
+    pq_verified: bool
+}
+
+priv fn authenticate(raw: [u8]) -> Verified needs { Host } fails { Issue } {
+    let outer = read_envelope(raw, false)?
+    let i: u64 = 0
+    expect(outer.payload, mut i, 0x82)?
+    let data = read_blob(outer.payload, mut i, 8192)?
+    let proof = read_blob(outer.payload, mut i, 4096)?
+    if i != outer.payload.len() { fail format_error() }
+    let m = unpack_manifest(data)?
+    verify_value(m.author.ec, signing_input(outer.payload, false)?, outer.signature, false)?
+    if proof.is_empty() != m.author.pq.is_empty() { fail format_error() }
+    let checked = false
+    if !proof.is_empty() {
+        let inner = read_envelope(proof, true)?
+        verify_value(m.author.pq, signing_input(data, true)?, inner.signature, true)?
+        checked = true
+    }
+    let id = author_id(m.author)?
+    Verified { manifest: move m, id, pq_verified: checked }
+}
